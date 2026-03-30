@@ -53,6 +53,7 @@ export interface Platform {
   send(chatId: string, text: string, options?: SendOptions): Promise<void>
   react(chatId: string, messageId: string, emoji: string): Promise<string | void>
   unreact?(chatId: string, messageId: string, reactionId?: string): Promise<void>
+  indicateTyping?(chatId: string): Promise<void>
   stop?(): Promise<void>
 }
 

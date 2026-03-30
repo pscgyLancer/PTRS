@@ -87,6 +87,10 @@ export class Engine {
 
     // 发送"正在输入"提示
     let reactionId: string | undefined
+    if (platform.indicateTyping) {
+      await platform.indicateTyping(msg.chatId)
+    }
+    // 同时添加表情反应（如果支持）
     if (platform.react && msg.messageId) {
       const emoji = msg.platform === 'feishu' ? 'OnIt' : '👨‍💻'
       reactionId = await platform.react(msg.chatId, msg.messageId, emoji) ?? undefined
@@ -107,8 +111,11 @@ export class Engine {
       this.sessions.setAgentSessionId(msg.platform, msg.chatId, result.sessionId)
 
       // 发送最终结果
+      logger.debug('Agent result', { result: result.result?.slice(0, 100), length: result.result?.length })
       if (result.result) {
         await platform.send(msg.chatId, result.result)
+      } else {
+        logger.warn('Empty result from agent')
       }
 
       // 移除表情反应

@@ -100,6 +100,15 @@ export class TelegramPlatform implements Platform {
     }
   }
 
+  /** 发送"正在输入"状态 */
+  async indicateTyping(chatId: string): Promise<void> {
+    try {
+      await this.bot.api.sendChatAction(chatId, 'typing')
+    } catch (error) {
+      logger.error('Error sending typing indicator', { chatId, error: String(error) })
+    }
+  }
+
   /** 停止平台 */
   async stop(): Promise<void> {
     await this.bot.stop()

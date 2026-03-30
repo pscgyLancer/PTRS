@@ -179,4 +179,9 @@ export class FeishuPlatform implements Platform {
   async stop(): Promise<void> {
     logger.info('Feishu disconnected')
   }
+
+  /** 飞书不支持"正在输入"状态，此方法为空实现 */
+  async indicateTyping(_chatId: string): Promise<void> {
+    // 飞书暂无此功能
+  }
 }
