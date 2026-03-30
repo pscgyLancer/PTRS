@@ -1,0 +1,118 @@
+// 核心类型定义
+
+/** Agent 事件类型 */
+export type AgentEventType = 'text' | 'tool_use' | 'tool_result' | 'error' | 'done'
+
+/** Agent 事件 */
+export interface AgentEvent {
+  type: AgentEventType
+  content?: string
+  toolName?: string
+  toolInput?: unknown
+  toolResult?: unknown
+  error?: string
+}
+
+/** 权限模式 */
+export type PermissionMode = 'default' | 'acceptEdits' | 'bypassPermissions' | 'plan'
+
+/** Agent 配置 */
+export interface AgentConfig {
+  model?: string
+  permissionMode?: PermissionMode
+  systemPrompt?: string | { type: 'preset'; preset: 'claude_code'; append?: string }
+  maxTokens?: number
+  settingSources?: ('user' | 'project' | 'local')[]
+}
+
+/** Agent 接口 */
+export interface Agent {
+  readonly name: string
+  chat(
+    prompt: string,
+    sessionId: string | null,
+    onEvent: (event: AgentEvent) => void
+  ): Promise<{ sessionId: string; result: string }>
+  clearSession?(sessionId: string): void
+}
+
+/** Platform 消息 */
+export interface PlatformMessage {
+  platform: string
+  chatId: string
+  userId: string
+  content: string
+  messageId?: string
+  replyTo?: string
+}
+
+/** Platform 接口 */
+export interface Platform {
+  readonly name: string
+  start(handler: MessageHandler): Promise<void>
+  send(chatId: string, text: string, options?: SendOptions): Promise<void>
+  stop?(): Promise<void>
+}
+
+/** 消息处理器 */
+export type MessageHandler = (msg: PlatformMessage) => Promise<void>
+
+/** 发送选项 */
+export interface SendOptions {
+  parseMode?: 'Markdown' | 'HTML' | 'text'
+  replyTo?: string
+}
+
+/** Platform 配置基类 */
+export interface PlatformConfigBase {
+  enabled?: boolean
+  allowedUsers?: string[]
+}
+
+/** Telegram 配置 */
+export interface TelegramConfig extends PlatformConfigBase {
+  token: string
+}
+
+/** 飞书配置 */
+export interface FeishuConfig extends PlatformConfigBase {
+  appId: string
+  appSecret: string
+}
+
+/** 项目配置 */
+export interface ProjectConfig {
+  name: string
+  platform: string
+  workDir: string
+}
+
+/** 应用配置 */
+export interface AppConfig {
+  agent: AgentConfig
+  platforms: {
+    telegram?: TelegramConfig
+    feishu?: FeishuConfig
+  }
+  projects: ProjectConfig[]
+}
+
+/** 会话状态 */
+export interface Session {
+  chatId: string
+  platform: string
+  projectId: string
+  agentSessionId: string | null
+  createdAt: Date
+  updatedAt: Date
+}
+
+/** 命令类型 */
+export type CommandType = 'clear' | 'mode' | 'model' | 'help' | 'status'
+
+/** 命令解析结果 */
+export interface ParsedCommand {
+  isCommand: boolean
+  type?: CommandType
+  args?: string
+}

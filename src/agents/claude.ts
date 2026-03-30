@@ -1,0 +1,125 @@
+// Claude Agent 实现
+
+import { query } from '@anthropic-ai/claude-agent-sdk'
+import type { Agent, AgentEvent, AgentConfig } from '../core/types.js'
+
+/** Claude Agent 配置 */
+export interface ClaudeAgentOptions extends AgentConfig {
+  cwd?: string
+}
+
+/** Claude Agent */
+export class ClaudeAgent implements Agent {
+  readonly name = 'claude'
+  private config: ClaudeAgentOptions
+  private sessions: Map<string, string> = new Map() // agentSessionId -> sessionId
+
+  constructor(config: ClaudeAgentOptions = {}) {
+    this.config = {
+      model: config.model || 'claude-sonnet-4-20250514',
+      permissionMode: config.permissionMode || 'acceptEdits',
+      systemPrompt: config.systemPrompt || { type: 'preset', preset: 'claude_code' },
+      settingSources: config.settingSources || ['project'],
+      cwd: config.cwd || process.cwd(),
+      ...config,
+    }
+  }
+
+  /** 执行对话 */
+  async chat(
+    prompt: string,
+    sessionId: string | null,
+    onEvent: (event: AgentEvent) => void
+  ): Promise<{ sessionId: string; result: string }> {
+    let result = ''
+    let newSessionId = ''
+
+    try {
+      const q = query({
+        prompt,
+        options: {
+          model: this.config.model,
+          cwd: this.config.cwd,
+          permissionMode: this.config.permissionMode,
+          systemPrompt: this.config.systemPrompt,
+          settingSources: this.config.settingSources,
+          resume: sessionId || undefined,
+        },
+      })
+
+      // 流式处理消息
+      for await (const msg of q) {
+        switch (msg.type) {
+          case 'system':
+            if (msg.subtype === 'init') {
+              newSessionId = msg.session_id
+            }
+            break
+
+          case 'assistant':
+            // 助手消息
+            if (msg.message?.content) {
+              const text = this.extractText(msg.message.content)
+              if (text) {
+                result += text
+                onEvent({ type: 'text', content: text })
+              }
+            }
+            break
+
+          case 'result':
+            if (msg.subtype === 'success' && msg.result) {
+              result = msg.result
+            }
+            onEvent({ type: 'done', content: result })
+            break
+        }
+      }
+
+      // 如果没有获取到 sessionId，生成一个
+      if (!newSessionId) {
+        newSessionId = sessionId || `session-${Date.now()}`
+      }
+
+      return { sessionId: newSessionId, result }
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error)
+      onEvent({ type: 'error', error: errMsg })
+      throw error
+    }
+  }
+
+  /** 从消息内容中提取文本 */
+  private extractText(content: unknown): string {
+    if (typeof content === 'string') return content
+    if (Array.isArray(content)) {
+      return content
+        .filter((block): block is { type: 'text'; text: string } =>
+          block && typeof block === 'object' && block.type === 'text'
+        )
+        .map(block => block.text)
+        .join('')
+    }
+    return ''
+  }
+
+  /** 清除会话 */
+  clearSession(sessionId: string): void {
+    this.sessions.delete(sessionId)
+  }
+
+  /** 设置工作目录 */
+  setCwd(cwd: string): void {
+    this.config.cwd = cwd
+  }
+
+  /** 设置模型 */
+  setModel(model: string): void {
+    this.config.model = model
+  }
+
+  /** 设置权限模式 */
+  setPermissionMode(mode: AgentConfig['permissionMode']): void {
+    this.config.permissionMode = mode
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "agent": {
+    "model": "claude-sonnet-4-20250514",
+    "permissionMode": "acceptEdits",
+    "systemPrompt": { "type": "preset", "preset": "claude_code" },
+    "settingSources": ["project"]
+  },
+  "platforms": {
+    "telegram": {
+      "enabled": true,
+      "token": "${TELEGRAM_BOT_TOKEN}",
+      "allowedUsers": []
+    },
+    "feishu": {
+      "enabled": true,
+      "appId": "${FEISHU_APP_ID}",
+      "appSecret": "${FEISHU_APP_SECRET}",
+      "allowedUsers": []
+    }
+  },
+  "projects": [
+    {
+      "name": "default",
+      "platform": "telegram",
+      "workDir": "."
+    }
+  ]
+}
