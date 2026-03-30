@@ -88,7 +88,7 @@ export class Engine {
     // 发送"正在输入"提示
     let reactionId: string | undefined
     if (platform.react && msg.messageId) {
-      const emoji = msg.platform === 'feishu' ? '🫡' : '👨‍💻'
+      const emoji = msg.platform === 'feishu' ? 'OnIt' : '👨‍💻'
       reactionId = await platform.react(msg.chatId, msg.messageId, emoji) ?? undefined
     }
 
