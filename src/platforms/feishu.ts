@@ -11,6 +11,7 @@ export class FeishuPlatform implements Platform {
   private client: lark.Client
   private wsClient?: lark.WSClient
   private handler?: MessageHandler
+  private processedMsgIds = new Set<string>()
 
   constructor(config: FeishuConfig) {
     this.config = config
@@ -67,6 +68,21 @@ export class FeishuPlatform implements Platform {
 
       const message = msgData.message
       if (!message) return
+
+      // 消息去重（飞书 WebSocket 可能重复投递同一事件）
+      const msgId = message.message_id
+      if (msgId) {
+        if (this.processedMsgIds.has(msgId)) {
+          logger.debug('Duplicate message ignored', { messageId: msgId })
+          return
+        }
+        this.processedMsgIds.add(msgId)
+        // 防止 Set 无限增长，保留最近 500 条
+        if (this.processedMsgIds.size > 500) {
+          const first = this.processedMsgIds.values().next().value
+          if (first) this.processedMsgIds.delete(first)
+        }
+      }
 
       // 解析消息内容
       const content = this.parseContent(message.content || '', message.message_type)
