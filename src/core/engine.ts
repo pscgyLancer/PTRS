@@ -102,6 +102,11 @@ export class Engine {
       // 更新会话
       this.sessions.setAgentSessionId(msg.platform, msg.chatId, result.sessionId)
 
+      // 发送最终结果
+      if (result.result) {
+        await platform.send(msg.chatId, result.result)
+      }
+
       const duration = Date.now() - startTime
       logger.info('Agent response completed', {
         chatId: msg.chatId,
