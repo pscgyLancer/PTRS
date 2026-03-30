@@ -2,6 +2,7 @@
 
 import * as lark from '@larksuiteoapi/node-sdk'
 import type { Platform, PlatformMessage, MessageHandler, SendOptions, FeishuConfig } from '../core/types.js'
+import { logger } from '../utils/logger.js'
 
 /** 飞书平台 */
 export class FeishuPlatform implements Platform {
@@ -42,7 +43,7 @@ export class FeishuPlatform implements Platform {
 
     // 启动 WebSocket 连接
     await this.wsClient.start({ eventDispatcher })
-    console.log('[Feishu] WebSocket connected')
+    logger.info('Feishu WebSocket connected', { appId: this.config.appId })
   }
 
   /** 处理消息 */
@@ -80,9 +81,15 @@ export class FeishuPlatform implements Platform {
         messageId: message.message_id,
       }
 
+      logger.debug('Feishu message received', {
+        chatId: message.chat_id,
+        userId: msgData.sender?.sender_id?.open_id,
+        type: message.message_type,
+      })
+
       await this.handler(platformMsg)
     } catch (error) {
-      console.error('Error handling feishu message:', error)
+      logger.error('Error handling Feishu message', { error: String(error) })
     }
   }
 
@@ -130,13 +137,12 @@ export class FeishuPlatform implements Platform {
         },
       })
     } catch (error) {
-      console.error('Error sending feishu message:', error)
+      logger.error('Error sending Feishu message', { chatId, error: String(error) })
     }
   }
 
   /** 停止平台 */
   async stop(): Promise<void> {
-    // WSClient 没有 stop 方法，连接会在进程退出时自动关闭
-    console.log('[Feishu] Disconnected')
+    logger.info('Feishu disconnected')
   }
 }

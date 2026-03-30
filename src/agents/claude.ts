@@ -2,6 +2,7 @@
 
 import { query } from '@anthropic-ai/claude-agent-sdk'
 import type { Agent, AgentEvent, AgentConfig } from '../core/types.js'
+import { logger } from '../utils/logger.js'
 
 /** Claude Agent 配置 */
 export interface ClaudeAgentOptions extends AgentConfig {
@@ -23,6 +24,11 @@ export class ClaudeAgent implements Agent {
       cwd: config.cwd || process.cwd(),
       ...config,
     }
+    logger.info('Claude Agent initialized', {
+      model: this.config.model,
+      mode: this.config.permissionMode,
+      cwd: this.config.cwd,
+    })
   }
 
   /** 执行对话 */
@@ -53,6 +59,7 @@ export class ClaudeAgent implements Agent {
           case 'system':
             if (msg.subtype === 'init') {
               newSessionId = msg.session_id
+              logger.debug('Session initialized', { sessionId: newSessionId, model: msg.model })
             }
             break
 
@@ -68,8 +75,15 @@ export class ClaudeAgent implements Agent {
             break
 
           case 'result':
-            if (msg.subtype === 'success' && msg.result) {
-              result = msg.result
+            if (msg.subtype === 'success') {
+              if (msg.result) result = msg.result
+              logger.debug('Query result', {
+                turns: msg.num_turns,
+                cost: msg.total_cost_usd?.toFixed(6),
+                duration: `${msg.duration_ms}ms`,
+              })
+            } else {
+              logger.warn('Query ended with error', { subtype: msg.subtype })
             }
             onEvent({ type: 'done', content: result })
             break
@@ -84,6 +98,7 @@ export class ClaudeAgent implements Agent {
       return { sessionId: newSessionId, result }
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error)
+      logger.error('Agent chat error', { error: errMsg })
       onEvent({ type: 'error', error: errMsg })
       throw error
     }

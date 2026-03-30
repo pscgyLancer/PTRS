@@ -5,14 +5,19 @@ import { Engine } from './core/engine.js'
 import { ClaudeAgent } from './agents/claude.js'
 import { TelegramPlatform } from './platforms/telegram.js'
 import { FeishuPlatform } from './platforms/feishu.js'
+import { logger, initLogger } from './utils/logger.js'
 import type { Platform } from './core/types.js'
 
 async function main() {
-  console.log('🚀 AI IM Bridge starting...')
+  // 初始化日志（支持环境变量 CC_LOG_FILE, CC_LOG_LEVEL）
+  initLogger({
+    level: (process.env.CC_LOG_LEVEL as 'debug' | 'info' | 'warn' | 'error') || 'info',
+  })
 
-  // 加载配置
+  logger.info('AI IM Bridge starting')
+
+  // 加载配置（会自动读取 ~/.claude/settings.json）
   const config = await loadConfig()
-  console.log('📁 Config loaded')
 
   // 创建 Agent
   const agents = new Map()
@@ -24,7 +29,6 @@ async function main() {
     cwd: config.projects[0]?.workDir || process.cwd(),
   })
   agents.set('claude', claudeAgent)
-  console.log('🤖 Claude Agent initialized')
 
   // 创建平台
   const platforms = new Map<string, Platform>()
@@ -33,32 +37,28 @@ async function main() {
   if (config.platforms.telegram?.enabled !== false && config.platforms.telegram?.token) {
     const telegram = new TelegramPlatform(config.platforms.telegram)
     platforms.set('telegram', telegram)
-    console.log('📱 Telegram platform initialized')
+    logger.info('Telegram platform initialized')
   }
 
   // 飞书平台
   if (config.platforms.feishu?.enabled !== false && config.platforms.feishu?.appId) {
     const feishu = new FeishuPlatform(config.platforms.feishu)
     platforms.set('feishu', feishu)
-    console.log('📘 Feishu platform initialized')
+    logger.info('Feishu platform initialized')
   }
 
   if (platforms.size === 0) {
-    console.error('❌ No platforms configured. Please check config.json')
+    logger.error('No platforms configured. Please check config.json')
     process.exit(1)
   }
 
   // 创建引擎
-  const engine = new Engine({
-    appConfig: config,
-    agents,
-    platforms,
-  })
+  const engine = new Engine({ appConfig: config, agents, platforms })
 
   // 启动所有平台
   const startPromises: Promise<void>[] = []
-
   for (const [name, platform] of platforms) {
+    logger.info('Starting platform', { name })
     startPromises.push(
       platform.start(async (msg) => {
         await engine.handleMessage(msg)
@@ -67,16 +67,15 @@ async function main() {
   }
 
   await Promise.all(startPromises)
-  console.log('✅ All platforms started')
+  logger.info('All platforms started', { count: platforms.size })
 
   // 优雅关闭
   const shutdown = async () => {
-    console.log('\n🛑 Shutting down...')
+    logger.info('Shutting down...')
     for (const [, platform] of platforms) {
-      if (platform.stop) {
-        await platform.stop()
-      }
+      if (platform.stop) await platform.stop()
     }
+    logger.close()
     process.exit(0)
   }
 
@@ -85,6 +84,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error('Fatal error:', err)
+  logger.error('Fatal error', { error: String(err) })
   process.exit(1)
 })

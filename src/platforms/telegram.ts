@@ -2,6 +2,7 @@
 
 import { Bot, Context, BotError } from 'grammy'
 import type { Platform, PlatformMessage, MessageHandler, SendOptions, TelegramConfig } from '../core/types.js'
+import { logger } from '../utils/logger.js'
 
 /** Telegram 平台 */
 export class TelegramPlatform implements Platform {
@@ -37,14 +38,14 @@ export class TelegramPlatform implements Platform {
       try {
         await this.handler(platformMsg)
       } catch (error) {
-        console.error('Error handling message:', error)
+        logger.error('Error handling Telegram message', { error: String(error) })
         await ctx.reply('处理消息时发生错误')
       }
     })
 
     // 错误处理
     this.bot.catch((err: BotError<Context>) => {
-      console.error('Telegram bot error:', err)
+      logger.error('Telegram bot error', { error: String(err) })
     })
   }
 
@@ -54,11 +55,10 @@ export class TelegramPlatform implements Platform {
 
     // 启动 bot (long polling)
     await this.bot.start()
-    console.log(`[Telegram] Bot started`)
 
     // 获取 bot 信息
     const me = await this.bot.api.getMe()
-    console.log(`[Telegram] Connected as @${me.username}`)
+    logger.info('Telegram bot started', { username: me.username, id: me.id })
   }
 
   /** 发送消息 */
@@ -69,7 +69,7 @@ export class TelegramPlatform implements Platform {
         reply_to_message_id: options?.replyTo ? Number(options.replyTo) : undefined,
       })
     } catch (error) {
-      console.error('Error sending message:', error)
+      logger.error('Error sending Telegram message', { chatId, error: String(error) })
       // 如果 Markdown 解析失败，尝试发送纯文本
       if (options?.parseMode === 'Markdown') {
         try {
@@ -84,6 +84,6 @@ export class TelegramPlatform implements Platform {
   /** 停止平台 */
   async stop(): Promise<void> {
     await this.bot.stop()
-    console.log('[Telegram] Bot stopped')
+    logger.info('Telegram bot stopped')
   }
 }

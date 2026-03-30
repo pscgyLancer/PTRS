@@ -4,6 +4,7 @@ import { readFile, access } from 'fs/promises'
 import { resolve } from 'path'
 import { homedir } from 'os'
 import type { AppConfig, PermissionMode } from '../core/types.js'
+import { logger } from '../utils/logger.js'
 
 /** Claude Code 设置文件结构 */
 interface ClaudeCodeSettings {
@@ -58,17 +59,17 @@ async function loadClaudeCodeSettings(): Promise<ClaudeCodeSettings | null> {
   try {
     await access(claudeSettingsPath)
   } catch {
-    console.log(`[Config] Claude Code settings not found at ${claudeSettingsPath}`)
+    logger.debug('Claude Code settings not found', { path: claudeSettingsPath })
     return null
   }
 
   try {
     const content = await readFile(claudeSettingsPath, 'utf-8')
     const settings = JSON.parse(content) as ClaudeCodeSettings
-    console.log(`[Config] Loaded Claude Code settings from ${claudeSettingsPath}`)
+    logger.info('Loaded Claude Code settings', { path: claudeSettingsPath })
     return settings
   } catch (error) {
-    console.error('[Config] Error loading Claude Code settings:', error)
+    logger.error('Error loading Claude Code settings', { error: String(error) })
     return null
   }
 }
@@ -86,10 +87,12 @@ function applyClaudeCodeEnv(env?: Record<string, string>): void {
     HTTP_PROXY: 'HTTP_PROXY',
   }
 
+  let applied = 0
   for (const [key, value] of Object.entries(env)) {
     // 设置原始环境变量
     if (!process.env[key]) {
       process.env[key] = value
+      applied++
     }
     // 设置映射的环境变量
     const mappedKey = envMappings[key]
@@ -98,7 +101,7 @@ function applyClaudeCodeEnv(env?: Record<string, string>): void {
     }
   }
 
-  console.log('[Config] Applied Claude Code environment variables')
+  logger.info('Applied Claude Code environment variables', { count: applied })
 }
 
 /** 从 Claude Code 设置提取配置 */
@@ -116,6 +119,7 @@ function extractClaudeCodeConfig(settings: ClaudeCodeSettings): Partial<AppConfi
     const mode = modeMap[settings.permissions.defaultMode]
     if (mode) {
       config.agent = { permissionMode: mode }
+      logger.debug('Extracted permission mode', { mode })
     }
   }
 
@@ -125,6 +129,7 @@ function extractClaudeCodeConfig(settings: ClaudeCodeSettings): Partial<AppConfi
       ...config.agent,
       model: settings.env.ANTHROPIC_MODEL,
     }
+    logger.debug('Extracted model', { model: settings.env.ANTHROPIC_MODEL })
   }
 
   return config
@@ -149,9 +154,9 @@ export async function loadConfig(configPath?: string): Promise<AppConfig> {
     const content = await readFile(path, 'utf-8')
     const parsed = JSON.parse(content)
     projectConfig = deepReplaceEnvVars(parsed) as Partial<AppConfig>
-    console.log(`[Config] Loaded project config from ${path}`)
+    logger.info('Loaded project config', { path })
   } catch {
-    console.log(`[Config] Project config not found at ${path}, using defaults`)
+    logger.debug('Project config not found, using defaults', { path })
   }
 
   // 3. 合并配置：项目配置 > Claude Code 设置 > 默认配置
