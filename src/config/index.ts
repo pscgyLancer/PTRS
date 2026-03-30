@@ -187,6 +187,11 @@ export async function loadConfig(configPath?: string): Promise<AppConfig> {
   // 3. 合并配置：项目配置 > Claude Code 设置 > 默认配置
   const claudeConfig = claudeSettings ? extractClaudeCodeConfig(claudeSettings) : {}
 
+  // 4. 应用日志级别配置
+  const logLevel = projectConfig.logLevel || 'info'
+  logger.setLevel(logLevel)
+  logger.info('Log level set', { level: logLevel })
+
   return {
     agent: {
       ...defaultConfig.agent,
@@ -195,5 +200,6 @@ export async function loadConfig(configPath?: string): Promise<AppConfig> {
     },
     platforms: projectConfig.platforms || defaultConfig.platforms,
     projects: projectConfig.projects || defaultConfig.projects,
+    logLevel,
   }
 }

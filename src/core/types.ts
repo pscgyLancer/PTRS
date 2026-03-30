@@ -116,6 +116,8 @@ export interface AppConfig {
     feishu?: FeishuConfig
   }
   projects: ProjectConfig[]
+  /** 日志级别：debug | info | warn | error */
+  logLevel?: 'debug' | 'info' | 'warn' | 'error'
 }
 
 /** 会话状态 */

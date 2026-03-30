@@ -244,7 +244,11 @@ export class TelegramPlatform implements Platform {
         }
 
         // 立即打印接收日志
-        console.log(`[TG] ${new Date().toISOString()} | Chat: ${msg.chat.id} | User: ${msg.from?.username || msg.from?.id} | Msg: ${msg.text?.slice(0, 50)}`)
+        logger.info('Message received', {
+          chatId: msg.chat.id,
+          user: msg.from?.username || msg.from?.id,
+          msg: msg.text?.slice(0, 50)
+        })
 
         const platformMsg: PlatformMessage = {
           platform: this.name,

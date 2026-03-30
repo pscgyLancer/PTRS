@@ -73,6 +73,13 @@ export class FeishuPlatform implements Platform {
 
       if (!content) return
 
+      // 立即打印接收日志
+      logger.info('Message received', {
+        chatId: message.chat_id,
+        user: msgData.sender?.sender_id?.open_id,
+        msg: content.slice(0, 50)
+      })
+
       const platformMsg: PlatformMessage = {
         platform: this.name,
         chatId: message.chat_id || '',
@@ -80,12 +87,6 @@ export class FeishuPlatform implements Platform {
         content,
         messageId: message.message_id,
       }
-
-      logger.debug('Feishu message received', {
-        chatId: message.chat_id,
-        userId: msgData.sender?.sender_id?.open_id,
-        type: message.message_type,
-      })
 
       await this.handler(platformMsg)
     } catch (error) {

@@ -74,5 +74,13 @@
     //   "platform": "feishu",
     //   "workDir": "/path/to/project"
     // }
-  ]
+  ],
+
+  // ==================== 日志配置 ====================
+  // 日志级别: debug | info | warn | error
+  // - debug: 显示所有日志，包括详细的调试信息
+  // - info: 显示一般信息、警告和错误（默认）
+  // - warn: 只显示警告和错误
+  // - error: 只显示错误
+  "logLevel": "info"
 }

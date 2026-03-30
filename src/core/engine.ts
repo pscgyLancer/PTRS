@@ -323,7 +323,6 @@ export class Engine {
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error)
       logger.error('Agent error', { chatId: msg.chatId, error: errMsg })
-      console.error(`[ENGINE ERROR] Chat: ${msg.chatId}, Error: ${errMsg}`)
       try {
         if (streamingController) {
           await streamingController.update(`❌ 错误: ${errMsg}`)
