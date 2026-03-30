@@ -1,6 +1,6 @@
 // 消息处理引擎
 
-import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode } from './types.js'
+import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, StreamingController } from './types.js'
 import { SessionManager } from './session.js'
 import { parseCommand, getHelpText } from './command.js'
 import { logger } from '../utils/logger.js'
@@ -97,13 +97,20 @@ export class Engine {
     }
 
     const startTime = Date.now()
+    let streamingController: StreamingController | null = null
+
     try {
+      // 如果支持流式发送，初始化流式控制器
+      if (platform.sendStreaming) {
+        streamingController = await platform.sendStreaming(msg.chatId, { parseMode: 'Markdown' })
+      }
+
       // 调用 Agent
       const result = await agent.chat(
         msg.content,
         session.agentSessionId,
         async (event) => {
-          await this.handleAgentEvent(platform, msg.chatId, event)
+          await this.handleAgentEvent(platform, msg.chatId, event, streamingController)
         }
       )
 
@@ -113,7 +120,12 @@ export class Engine {
       // 发送最终结果
       logger.debug('Agent result', { result: result.result?.slice(0, 100), length: result.result?.length })
       if (result.result) {
-        await platform.send(msg.chatId, result.result)
+        if (streamingController) {
+          await streamingController.update(result.result)
+          await streamingController.end()
+        } else {
+          await platform.send(msg.chatId, result.result, { parseMode: 'Markdown' })
+        }
       } else {
         logger.warn('Empty result from agent')
       }
@@ -132,7 +144,12 @@ export class Engine {
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error)
       logger.error('Agent error', { chatId: msg.chatId, error: errMsg })
-      await platform.send(msg.chatId, `❌ 错误: ${errMsg}`)
+      if (streamingController) {
+        await streamingController.update(`❌ 错误: ${errMsg}`)
+        await streamingController.end()
+      } else {
+        await platform.send(msg.chatId, `❌ 错误: ${errMsg}`)
+      }
       // 出错时也移除表情
       if (platform.unreact && msg.messageId) {
         await platform.unreact(msg.chatId, msg.messageId, reactionId)
@@ -141,8 +158,19 @@ export class Engine {
   }
 
   /** 处理 Agent 事件 */
-  private async handleAgentEvent(platform: Platform, chatId: string, event: { type: string; content?: string; toolName?: string }): Promise<void> {
+  private async handleAgentEvent(
+    platform: Platform,
+    chatId: string,
+    event: { type: string; content?: string; toolName?: string },
+    streamingController?: { update(text: string): Promise<void> } | null
+  ): Promise<void> {
     switch (event.type) {
+      case 'text':
+        // 流式文本更新
+        if (streamingController && event.content) {
+          await streamingController.update(event.content)
+        }
+        break
       case 'tool_use':
         logger.debug('Tool use', { tool: event.toolName })
         await platform.send(chatId, `🔧 使用工具: ${event.toolName || 'unknown'}`)

@@ -1,8 +1,78 @@
 // Telegram 平台实现
 
 import { Bot, Context, BotError } from 'grammy'
-import type { Platform, PlatformMessage, MessageHandler, SendOptions, TelegramConfig } from '../core/types.js'
+import type { Platform, PlatformMessage, MessageHandler, SendOptions, TelegramConfig, StreamingController } from '../core/types.js'
 import { logger } from '../utils/logger.js'
+
+/** Telegram 流式消息控制器 */
+class TelegramStreamingController implements StreamingController {
+  private bot: Bot
+  private chatId: string
+  private messageId?: number
+  private currentText: string = ''
+  private updateInterval: number = 1000 // 最少 1 秒更新一次
+  private lastUpdateTime: number = 0
+  private pendingText: string = ''
+  private updateTimer?: NodeJS.Timeout
+  private parseMode?: 'Markdown' | 'HTML'
+
+  constructor(bot: Bot, chatId: string, parseMode?: 'Markdown' | 'HTML') {
+    this.bot = bot
+    this.chatId = chatId
+    this.parseMode = parseMode
+  }
+
+  async init(): Promise<void> {
+    const msg = await this.bot.api.sendMessage(this.chatId, '⏳ 思考中...', {
+      parse_mode: this.parseMode,
+    })
+    this.messageId = msg.message_id
+  }
+
+  async update(text: string): Promise<void> {
+    this.pendingText = text
+
+    // 检查是否需要立即更新
+    const now = Date.now()
+    if (now - this.lastUpdateTime >= this.updateInterval) {
+      await this.flush()
+    } else if (!this.updateTimer) {
+      // 设置延迟更新
+      this.updateTimer = setTimeout(() => {
+        this.flush().catch(() => {})
+      }, this.updateInterval - (now - this.lastUpdateTime))
+    }
+  }
+
+  private async flush(): Promise<void> {
+    if (!this.messageId || this.pendingText === this.currentText) return
+
+    // 清理定时器
+    if (this.updateTimer) {
+      clearTimeout(this.updateTimer)
+      this.updateTimer = undefined
+    }
+
+    try {
+      await this.bot.api.editMessageText(this.chatId, this.messageId, this.pendingText, {
+        parse_mode: this.parseMode,
+      })
+      this.currentText = this.pendingText
+      this.lastUpdateTime = Date.now()
+    } catch (error) {
+      // 忽略编辑失败的错误（如消息未改变）
+      logger.debug('Edit message failed', { error: String(error) })
+    }
+  }
+
+  async end(): Promise<void> {
+    // 确保最后的更新被应用
+    if (this.updateTimer) {
+      clearTimeout(this.updateTimer)
+    }
+    await this.flush()
+  }
+}
 
 /** Telegram 平台 */
 export class TelegramPlatform implements Platform {
@@ -79,6 +149,14 @@ export class TelegramPlatform implements Platform {
         }
       }
     }
+  }
+
+  /** 开始流式发送消息 */
+  async sendStreaming(chatId: string, options?: SendOptions): Promise<StreamingController> {
+    const parseMode = options?.parseMode === 'text' ? undefined : options?.parseMode
+    const controller = new TelegramStreamingController(this.bot, chatId, parseMode)
+    await controller.init()
+    return controller
   }
 
   /** 对消息添加表情反应 */

@@ -46,11 +46,18 @@ export interface PlatformMessage {
   replyTo?: string
 }
 
+/** 流式发送控制器 */
+export interface StreamingController {
+  update(text: string): Promise<void>
+  end(): Promise<void>
+}
+
 /** Platform 接口 */
 export interface Platform {
   readonly name: string
   start(handler: MessageHandler): Promise<void>
   send(chatId: string, text: string, options?: SendOptions): Promise<void>
+  sendStreaming?(chatId: string, options?: SendOptions): Promise<StreamingController>
   react(chatId: string, messageId: string, emoji: string): Promise<string | void>
   unreact?(chatId: string, messageId: string, reactionId?: string): Promise<void>
   indicateTyping?(chatId: string): Promise<void>
