@@ -5,7 +5,7 @@ node_modules/
 dist/
 
 # Config files (may contain secrets)
-config.json
+config.jsonc
 
 # Environment files
 .env
