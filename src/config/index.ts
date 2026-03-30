@@ -135,6 +135,20 @@ function extractClaudeCodeConfig(settings: ClaudeCodeSettings): Partial<AppConfi
   return config
 }
 
+/** 解析 JSONC（带注释的 JSON） */
+function parseJSONC(content: string): unknown {
+  // 移除单行注释和多行注释
+  let result = content
+    // 移除多行注释 /* ... */
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    // 移除单行注释 // ...
+    .replace(/\/\/.*$/gm, '')
+    // 移除尾随逗号（JSONC 允许）
+    .replace(/,(\s*[}\]])/g, '$1')
+
+  return JSON.parse(result)
+}
+
 /** 加载配置文件 */
 export async function loadConfig(configPath?: string): Promise<AppConfig> {
   // 1. 先加载 Claude Code 设置
@@ -145,18 +159,29 @@ export async function loadConfig(configPath?: string): Promise<AppConfig> {
     applyClaudeCodeEnv(claudeSettings.env)
   }
 
-  // 2. 加载项目配置文件
-  const path = configPath || resolve(process.cwd(), 'config.json')
+  // 2. 加载项目配置文件（支持 .json 和 .jsonc）
+  const basePath = configPath || resolve(process.cwd(), 'config')
+  const candidates = [`${basePath}.jsonc`, `${basePath}.json`, configPath].filter(Boolean) as string[]
   let projectConfig: Partial<AppConfig> = {}
+  let loadedPath = ''
 
-  try {
-    await access(path)
-    const content = await readFile(path, 'utf-8')
-    const parsed = JSON.parse(content)
-    projectConfig = deepReplaceEnvVars(parsed) as Partial<AppConfig>
-    logger.info('Loaded project config', { path })
-  } catch {
-    logger.debug('Project config not found, using defaults', { path })
+  for (const candidate of candidates) {
+    try {
+      await access(candidate)
+      const content = await readFile(candidate, 'utf-8')
+      const parsed = candidate.endsWith('.jsonc') ? parseJSONC(content) : JSON.parse(content)
+      projectConfig = deepReplaceEnvVars(parsed) as Partial<AppConfig>
+      loadedPath = candidate
+      break
+    } catch {
+      continue
+    }
+  }
+
+  if (loadedPath) {
+    logger.info('Loaded project config', { path: loadedPath })
+  } else {
+    logger.warn('Project config not found, using defaults')
   }
 
   // 3. 合并配置：项目配置 > Claude Code 设置 > 默认配置

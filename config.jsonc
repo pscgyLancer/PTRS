@@ -1,6 +1,6 @@
 {
   "agent": {
-    "model": "claude-sonnet-4-20250514",
+    "model": "claude-haiku-4-5-20251001",
     "permissionMode": "acceptEdits",
     "systemPrompt": { "type": "preset", "preset": "claude_code" },
     "settingSources": ["project"]
@@ -8,20 +8,25 @@
   "platforms": {
     "telegram": {
       "enabled": true,
-      "token": "${TELEGRAM_BOT_TOKEN}",
+      "token": "8374210061:AAHJh7HAoR5LL87V8lOmF5BHjqTMLqWekK4",
       "allowedUsers": []
     },
     "feishu": {
       "enabled": true,
-      "appId": "${FEISHU_APP_ID}",
-      "appSecret": "${FEISHU_APP_SECRET}",
+      "appId": "cli_a92ba8eefdb8dbcb",
+      "appSecret": "iB8pjBNvhSQ9aeW77xh7YFwHEfs0L35w",
       "allowedUsers": []
     }
   },
   "projects": [
     {
-      "name": "default",
+      "name": "my-project",
       "platform": "telegram",
+      "workDir": "."
+    },
+    {
+      "name": "my-project1",
+      "platform": "feishu",
       "workDir": "."
     }
   ]

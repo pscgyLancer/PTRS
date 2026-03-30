@@ -1,0 +1,78 @@
+{
+  // ==================== Agent 配置 ====================
+  "agent": {
+    // 使用的 Claude 模型
+    // 可选值: claude-sonnet-4-20250514, claude-opus-4-20250514 等
+    "model": "claude-sonnet-4-20250514",
+
+    // 权限模式，控制 Agent 执行操作时的权限级别
+    // - default: 默认模式，每次操作都需要确认
+    // - acceptEdits: 自动接受文件编辑操作
+    // - bypassPermissions: 跳过所有权限检查（危险）
+    // - plan: 规划模式，只生成计划不执行
+    "permissionMode": "acceptEdits",
+
+    // 系统提示词配置
+    // preset: 使用预设的提示词模板
+    "systemPrompt": { "type": "preset", "preset": "claude_code" },
+
+    // 设置来源，决定从哪里加载 Claude Code 设置
+    // 可选: user（用户级别）, project（项目级别）, local（本地级别）
+    "settingSources": ["project"]
+  },
+
+  // ==================== 平台配置 ====================
+  "platforms": {
+    // Telegram 平台配置
+    "telegram": {
+      // 是否启用该平台
+      "enabled": true,
+
+      // Bot Token，从 @BotFather 获取
+      // 支持环境变量替换: ${TELEGRAM_BOT_TOKEN}
+      "token": "${TELEGRAM_BOT_TOKEN}",
+
+      // 允许访问的用户 ID 列表
+      // 留空则允许所有用户访问
+      // 示例: ["123456789", "987654321"]
+      "allowedUsers": []
+    },
+
+    // 飞书平台配置
+    "feishu": {
+      // 是否启用该平台
+      "enabled": true,
+
+      // 飞书应用凭证
+      // 从飞书开放平台获取: https://open.feishu.cn/
+      "appId": "${FEISHU_APP_ID}",
+      "appSecret": "${FEISHU_APP_SECRET}",
+
+      // 允许访问的用户 open_id 列表
+      // 留空则允许所有用户访问
+      "allowedUsers": []
+    }
+  },
+
+  // ==================== 项目配置 ====================
+  // 定义不同平台对应的工作目录
+  "projects": [
+    {
+      // 项目名称（标识用）
+      "name": "default",
+
+      // 关联的平台: telegram 或 feishu
+      "platform": "telegram",
+
+      // 工作目录，Agent 将在此目录下执行操作
+      // 可以是相对路径（相对于项目根目录）或绝对路径
+      "workDir": "."
+    }
+    // 可配置多个项目，关联不同平台
+    // {
+    //   "name": "my-project",
+    //   "platform": "feishu",
+    //   "workDir": "/path/to/project"
+    // }
+  ]
+}
