@@ -67,10 +67,21 @@ export interface Platform {
 /** 消息处理器 */
 export type MessageHandler = (msg: PlatformMessage) => Promise<void>
 
+/** Inline Keyboard 按钮 */
+export interface InlineKeyboardButton {
+  text: string
+  callbackData?: string
+  url?: string
+}
+
+/** Inline Keyboard 行 */
+export type InlineKeyboardRow = InlineKeyboardButton[]
+
 /** 发送选项 */
 export interface SendOptions {
   parseMode?: 'Markdown' | 'HTML' | 'text'
   replyTo?: string
+  inlineKeyboard?: InlineKeyboardRow[]
 }
 
 /** Platform 配置基类 */

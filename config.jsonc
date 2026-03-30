@@ -1,7 +1,7 @@
 {
   "agent": {
     "model": "claude-haiku-4-5-20251001",
-    "permissionMode": "acceptEdits",
+    "permissionMode": "bypassPermissions",
     "systemPrompt": { "type": "preset", "preset": "claude_code" },
     "settingSources": ["project"]
   },
@@ -31,3 +31,4 @@
     }
   ]
 }
+
