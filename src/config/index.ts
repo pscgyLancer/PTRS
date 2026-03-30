@@ -20,7 +20,7 @@ interface ClaudeCodeSettings {
 /** 默认配置 */
 const defaultConfig: AppConfig = {
   agent: {
-    model: 'claude-sonnet-4-20250514',
+    model: 'claude-sonnet-4-6',
     permissionMode: 'acceptEdits',
     systemPrompt: { type: 'preset', preset: 'claude_code' },
     settingSources: ['user', 'project'],
