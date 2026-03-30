@@ -1,13 +1,16 @@
 // 消息处理引擎
 
+import { existsSync } from 'fs'
+import { isAbsolute, resolve } from 'path'
 import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, StreamingController } from './types.js'
 import { SessionManager } from './session.js'
 import { parseCommand, getHelpText } from './command.js'
 import { logger } from '../utils/logger.js'
+import { DirHistory } from './dir-history.js'
 
 /** 引擎配置 */
 export interface EngineConfig {
-  appConfig: AppConfig
+  appConfig: AppConfig & { projects: { name: string; platform: string; workDir: string }[] }
   agents: Map<string, Agent>
   platforms: Map<string, Platform>
 }
@@ -20,6 +23,11 @@ export class Engine {
   private appConfig: AppConfig
   private currentMode: PermissionMode
   private currentModel: string
+  private currentWorkDir: string
+  private baseWorkDir: string
+  private dirHistory: DirHistory
+  private usageStats: Map<string, { requests: number; tokens: number; lastUsed: Date }>
+  private activeChats: Set<string>
 
   constructor(config: EngineConfig) {
     this.sessions = new SessionManager()
@@ -28,7 +36,31 @@ export class Engine {
     this.appConfig = config.appConfig
     this.currentMode = config.appConfig.agent.permissionMode || 'acceptEdits'
     this.currentModel = config.appConfig.agent.model || 'claude-sonnet-4-20250514'
-    logger.info('Engine initialized', { model: this.currentModel, mode: this.currentMode })
+    this.baseWorkDir = config.appConfig.projects[0]?.workDir || process.cwd()
+    this.currentWorkDir = this.baseWorkDir
+
+    // 初始化目录历史（按项目分组）
+    const projectName = config.appConfig.projects[0]?.name || 'default'
+    this.dirHistory = new DirHistory()
+    const history = this.dirHistory.list(projectName)
+    if (history.length > 0) {
+      this.currentWorkDir = history[0]
+    }
+    this.dirHistory.add(projectName, this.currentWorkDir)
+
+    this.usageStats = new Map()
+    this.activeChats = new Set()
+    logger.info('Engine initialized', {
+      model: this.currentModel,
+      mode: this.currentMode,
+      workDir: this.currentWorkDir,
+      project: projectName
+    })
+  }
+
+  /** 获取当前项目名称 */
+  private getCurrentProject(): string {
+    return this.appConfig.projects[0]?.name || 'default'
   }
 
   /** 处理平台消息 */
@@ -54,11 +86,35 @@ export class Engine {
       return
     }
 
+    // 处理回调命令（来自 InlineKeyboard）
+    if (msg.content.startsWith('[callback]')) {
+      const callbackContent = msg.content.replace('[callback]', '').trim()
+      logger.info('Callback received', { content: callbackContent })
+
+      // 解析回调内容是否为命令
+      const callbackCmd = parseCommand(callbackContent)
+      if (callbackCmd.isCommand) {
+        // 执行命令，不传递给 AI
+        await this.handleCommand(msg, callbackCmd.type!, callbackCmd.args)
+        return
+      }
+      // 如果不是命令，作为普通消息处理（去掉 callback 标记）
+      msg.content = callbackContent
+    }
+
     // 解析命令
     const cmd = parseCommand(msg.content)
     if (cmd.isCommand) {
       logger.info('Command received', { type: cmd.type, args: cmd.args })
       await this.handleCommand(msg, cmd.type!, cmd.args)
+      return
+    }
+
+    // 检查是否有活跃的对话需要停止
+    const chatKey = `${msg.platform}:${msg.chatId}`
+    if (this.activeChats.has(chatKey)) {
+      logger.warn('Chat already in progress', { chatId: msg.chatId })
+      await platform.send(msg.chatId, '⏳ 当前有对话正在进行，请等待完成或使用 /stop 停止')
       return
     }
 
@@ -99,6 +155,9 @@ export class Engine {
     const startTime = Date.now()
     let streamingController: StreamingController | null = null
     let accumulatedText = '' // 累积文本
+
+    // 标记对话开始
+    this.activeChats.add(chatKey)
 
     try {
       // 如果支持流式发送，初始化流式控制器
@@ -147,6 +206,9 @@ export class Engine {
         sessionId: result.sessionId,
         duration: `${duration}ms`
       })
+
+      // 更新使用统计
+      this.updateUsageStats(chatKey, duration)
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error)
       logger.error('Agent error', { chatId: msg.chatId, error: errMsg })
@@ -160,6 +222,9 @@ export class Engine {
       if (platform.unreact && msg.messageId) {
         await platform.unreact(msg.chatId, msg.messageId, reactionId)
       }
+    } finally {
+      // 标记对话结束
+      this.activeChats.delete(chatKey)
     }
   }
 
@@ -217,7 +282,66 @@ export class Engine {
 
   /** 执行命令 */
   private async executeCommand(platform: Platform, chatId: string, type: string, args?: string): Promise<void> {
+    const chatKey = `${platform.name}:${chatId}`
+
     switch (type) {
+      case 'new':
+        // 创建新会话并可选地开始对话
+        this.sessions.clear(platform.name, chatId)
+        logger.info('New session created', { chatId })
+        if (args) {
+          await platform.send(chatId, '✅ 新会话已创建，开始处理...')
+          // 创建临时消息对象来触发对话
+          const tempMsg: PlatformMessage = {
+            platform: platform.name,
+            chatId,
+            userId: 'command',
+            content: args,
+          }
+          await this.handleMessage(tempMsg)
+        } else {
+          await platform.send(chatId, '✅ 新会话已创建')
+        }
+        break
+
+      case 'sessions':
+        // 列出所有活跃会话
+        const allSessions = this.sessions.getAll()
+        if (allSessions.length === 0) {
+          await platform.send(chatId, '📋 当前没有活跃会话')
+        } else {
+          const sessionList = allSessions.map((s, i) =>
+            `${i + 1}. ${s.platform}:${s.chatId}\n   项目: ${s.projectId}\n   会话ID: ${s.agentSessionId || '无'}\n   更新: ${s.updatedAt.toLocaleString()}`
+          ).join('\n\n')
+          await platform.send(chatId, `📋 活跃会话 (${allSessions.length}):\n\n${sessionList}`)
+        }
+        break
+
+      case 'stop':
+        // 停止当前对话（仅标记，实际停止由对话逻辑处理）
+        if (this.activeChats.has(chatKey)) {
+          this.activeChats.delete(chatKey)
+          logger.info('Chat stopped by user', { chatId })
+          await platform.send(chatId, '⏹️ 对话已停止')
+        } else {
+          await platform.send(chatId, 'ℹ️ 当前没有进行中的对话')
+        }
+        break
+
+      case 'dir':
+        await this.handleDirCommand(platform, chatId, args)
+        break
+
+      case 'skills':
+        // 列出可用技能/工具
+        await platform.send(chatId, this.getSkillsText(), { parseMode: 'Markdown' })
+        break
+
+      case 'usage':
+        // 查看使用情况统计
+        await platform.send(chatId, this.getUsageStats(chatKey), { parseMode: 'Markdown' })
+        break
+
       case 'clear':
         this.sessions.clear(platform.name, chatId)
         logger.info('Session cleared', { chatId })
@@ -230,7 +354,35 @@ export class Engine {
           logger.info('Mode changed', { mode: args })
           await platform.send(chatId, `✅ 权限模式已设置为: ${args}`)
         } else {
-          await platform.send(chatId, `当前权限模式: ${this.currentMode}\n可用: default, acceptEdits, bypassPermissions, plan`)
+          const modes: { key: PermissionMode; label: string; desc: string }[] = [
+            { key: 'default', label: '🔒 默认', desc: '需要确认敏感操作' },
+            { key: 'acceptEdits', label: '✏️ 接受编辑', desc: '自动接受文件编辑' },
+            { key: 'bypassPermissions', label: '⚡ 绕过权限', desc: '自动执行所有操作' },
+            { key: 'plan', label: '📋 计划模式', desc: '先制定计划再执行' },
+          ]
+
+          let modeText = `📊 *当前权限模式*\n▶️ ${this.currentMode}\n\n*点击按钮切换模式:*`
+
+          // 构建 InlineKeyboard，每行2个按钮
+          const keyboard: { text: string; callbackData: string }[][] = []
+          for (let i = 0; i < modes.length; i += 2) {
+            const row: { text: string; callbackData: string }[] = []
+            const m1 = modes[i]
+            const label1 = m1.key === this.currentMode ? `✓ ${m1.label}` : m1.label
+            row.push({ text: label1, callbackData: `/mode ${m1.key}` })
+
+            if (i + 1 < modes.length) {
+              const m2 = modes[i + 1]
+              const label2 = m2.key === this.currentMode ? `✓ ${m2.label}` : m2.label
+              row.push({ text: label2, callbackData: `/mode ${m2.key}` })
+            }
+            keyboard.push(row)
+          }
+
+          await platform.send(chatId, modeText, {
+            parseMode: 'Markdown',
+            inlineKeyboard: keyboard
+          })
         }
         break
 
@@ -240,16 +392,52 @@ export class Engine {
           logger.info('Model changed', { model: args })
           await platform.send(chatId, `✅ 模型已设置为: ${args}`)
         } else {
-          await platform.send(chatId, `当前模型: ${this.currentModel}`)
+          const commonModels = [
+            { key: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
+            { key: 'claude-opus-4-6', label: 'Opus 4.6' },
+            { key: 'claude-haiku-4-5-20251001', label: 'Haiku 4.5' },
+          ]
+
+          let modelText = `📊 *当前模型*\n▶️ ${this.currentModel}\n\n*点击按钮切换模型:*`
+
+          // 构建 InlineKeyboard
+          const keyboard: { text: string; callbackData: string }[][] = []
+          for (const model of commonModels) {
+            const label = model.key === this.currentModel ? `✓ ${model.label}` : model.label
+            keyboard.push([{ text: label, callbackData: `/model ${model.key}` }])
+          }
+
+          await platform.send(chatId, modelText, {
+            parseMode: 'Markdown',
+            inlineKeyboard: keyboard
+          })
         }
         break
 
       case 'status':
         const session = this.sessions.get(platform.name, chatId)
-        const status = session
-          ? `会话ID: ${session.agentSessionId || '无'}\n创建时间: ${session.createdAt.toLocaleString()}\n更新时间: ${session.updatedAt.toLocaleString()}`
-          : '无活跃会话'
-        await platform.send(chatId, `📊 状态\n模型: ${this.currentModel}\n模式: ${this.currentMode}\n${status}`)
+        const isActive = this.activeChats.has(chatKey)
+        const stats = this.usageStats.get(chatKey)
+        let statusText = '📊 *当前状态*\n\n'
+        statusText += `🤖 模型: ${this.currentModel}\n`
+        statusText += `🔒 模式: ${this.currentMode}\n`
+        statusText += `📁 目录: ${this.currentWorkDir}\n`
+        statusText += `💬 对话中: ${isActive ? '是' : '否'}\n\n`
+        if (session) {
+          statusText += `*会话信息*\n`
+          statusText += `ID: ${session.agentSessionId || '无'}\n`
+          statusText += `项目: ${session.projectId}\n`
+          statusText += `创建: ${session.createdAt.toLocaleString()}\n`
+          statusText += `更新: ${session.updatedAt.toLocaleString()}\n\n`
+        } else {
+          statusText += `*会话信息*: 无活跃会话\n\n`
+        }
+        if (stats) {
+          statusText += `*使用统计*\n`
+          statusText += `请求数: ${stats.requests}\n`
+          statusText += `最后使用: ${stats.lastUsed.toLocaleString()}`
+        }
+        await platform.send(chatId, statusText, { parseMode: 'Markdown' })
         break
 
       case 'help':
@@ -258,11 +446,143 @@ export class Engine {
     }
   }
 
+  /** 更新使用统计 */
+  private updateUsageStats(chatKey: string, duration: number): void {
+    const stats = this.usageStats.get(chatKey)
+    if (stats) {
+      stats.requests++
+      stats.lastUsed = new Date()
+    } else {
+      this.usageStats.set(chatKey, {
+        requests: 1,
+        tokens: 0,
+        lastUsed: new Date(),
+      })
+    }
+  }
+
+  /** 获取使用情况统计 */
+  private getUsageStats(chatKey: string): string {
+    const stats = this.usageStats.get(chatKey)
+    if (!stats) {
+      return '📊 *使用情况*\n\n暂无使用记录'
+    }
+    return `📊 *使用情况*\n\n` +
+      `请求次数: ${stats.requests}\n` +
+      `最后使用: ${stats.lastUsed.toLocaleString()}`
+  }
+
+  /** 获取可用技能列表 */
+  private getSkillsText(): string {
+    return `🔧 *可用技能/工具*\n\n` +
+      `Claude Code 内置工具:\n` +
+      `• Bash - 执行 shell 命令\n` +
+      `• Edit - 编辑文件\n` +
+      `• Read - 读取文件\n` +
+      `• Glob - 文件搜索\n` +
+      `• Grep - 内容搜索\n` +
+      `• LS - 列出目录\n\n` +
+      `使用 "/mode plan" 可在执行前查看计划`
+  }
+
   /** 获取当前配置 */
   getConfig() {
     return {
       model: this.currentModel,
       mode: this.currentMode,
+      workDir: this.currentWorkDir,
     }
+  }
+
+  /** 处理 /dir 命令 */
+  private async handleDirCommand(platform: Platform, chatId: string, args?: string): Promise<void> {
+    const project = this.getCurrentProject()
+
+    // 无参数 - 显示当前目录和历史
+    if (!args) {
+      const history = this.dirHistory.list(project)
+      let dirText = `📁 *当前工作目录*\n\`${this.currentWorkDir}\``
+      const keyboard: { text: string; callbackData: string }[][] = []
+
+      if (history.length > 1) {
+        dirText += `\n\n*历史记录:*`
+        history.forEach((dir, i) => {
+          const marker = dir === this.currentWorkDir ? '▶️' : `${i + 1}.`
+          dirText += `\n${marker} \`${dir}\``
+        })
+        dirText += `\n\n*点击按钮快速切换:*`
+
+        // 每行4个按钮
+        for (let i = 0; i < history.length; i += 4) {
+          const row: { text: string; callbackData: string }[] = []
+          for (let j = i; j < Math.min(i + 4, history.length); j++) {
+            const label = history[j] === this.currentWorkDir ? `📍 ${j + 1}` : `${j + 1}`
+            row.push({ text: label, callbackData: `/dir ${j + 1}` })
+          }
+          keyboard.push(row)
+        }
+      }
+
+      await platform.send(chatId, dirText, {
+        parseMode: 'Markdown',
+        inlineKeyboard: keyboard.length > 0 ? keyboard : undefined
+      })
+      return
+    }
+
+    const arg = args.trim().toLowerCase()
+
+    // 处理特殊命令
+    if (arg === 'reset') {
+      // 重置到基础目录
+      this.currentWorkDir = this.baseWorkDir
+      this.sessions.clear(platform.name, chatId)
+      logger.info('Working directory reset', { workDir: this.currentWorkDir })
+      await platform.send(chatId, `✅ 已重置到基础目录: ${this.currentWorkDir}`)
+      return
+    }
+
+    if (arg === '-') {
+      // 切换到上一个目录
+      const prevDir = this.dirHistory.previous(project)
+      if (!prevDir) {
+        await platform.send(chatId, '❌ 没有上一个目录')
+        return
+      }
+      args = prevDir
+    }
+
+    // 尝试解析为序号
+    const index = parseInt(args, 10)
+    if (!isNaN(index) && index > 0) {
+      const dir = this.dirHistory.get(project, index)
+      if (!dir) {
+        await platform.send(chatId, `❌ 无效的历史序号: ${index}`)
+        return
+      }
+      args = dir
+    }
+
+    // 解析路径（支持相对路径）
+    let newDir = args
+    if (!isAbsolute(newDir)) {
+      newDir = resolve(this.currentWorkDir, newDir)
+    }
+
+    // 验证目录是否存在
+    if (!existsSync(newDir)) {
+      await platform.send(chatId, `❌ 目录不存在: ${newDir}`)
+      return
+    }
+
+    // 切换目录
+    this.currentWorkDir = newDir
+    this.dirHistory.add(project, newDir)
+
+    // 清理会话（参考 cc-connect）
+    this.sessions.clear(platform.name, chatId)
+
+    logger.info('Working directory changed', { workDir: newDir })
+    await platform.send(chatId, `✅ 工作目录已切换为: ${newDir}`)
   }
 }

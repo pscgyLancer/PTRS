@@ -129,7 +129,18 @@ export interface Session {
 }
 
 /** 命令类型 */
-export type CommandType = 'clear' | 'mode' | 'model' | 'help' | 'status'
+export type CommandType =
+  | 'clear'
+  | 'mode'
+  | 'model'
+  | 'help'
+  | 'status'
+  | 'new'
+  | 'sessions'
+  | 'stop'
+  | 'dir'
+  | 'skills'
+  | 'usage'
 
 /** 命令解析结果 */
 export interface ParsedCommand {
