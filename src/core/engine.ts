@@ -98,6 +98,7 @@ export class Engine {
 
     const startTime = Date.now()
     let streamingController: StreamingController | null = null
+    let accumulatedText = '' // 累积文本
 
     try {
       // 如果支持流式发送，初始化流式控制器
@@ -110,21 +111,26 @@ export class Engine {
         msg.content,
         session.agentSessionId,
         async (event) => {
-          await this.handleAgentEvent(platform, msg.chatId, event, streamingController)
+          // 累积文本
+          if (event.type === 'text' && event.content) {
+            accumulatedText += event.content
+          }
+          await this.handleAgentEvent(platform, msg.chatId, event, streamingController, accumulatedText)
         }
       )
 
       // 更新会话
       this.sessions.setAgentSessionId(msg.platform, msg.chatId, result.sessionId)
 
-      // 发送最终结果
-      logger.debug('Agent result', { result: result.result?.slice(0, 100), length: result.result?.length })
-      if (result.result) {
+      // 发送最终结果（优先使用累积文本）
+      const finalText = result.result || accumulatedText
+      logger.debug('Agent result', { result: finalText?.slice(0, 100), length: finalText?.length })
+      if (finalText) {
         if (streamingController) {
-          await streamingController.update(result.result)
+          await streamingController.update(finalText)
           await streamingController.end()
         } else {
-          await platform.send(msg.chatId, result.result, { parseMode: 'Markdown' })
+          await platform.send(msg.chatId, finalText, { parseMode: 'Markdown' })
         }
       } else {
         logger.warn('Empty result from agent')
@@ -162,13 +168,14 @@ export class Engine {
     platform: Platform,
     chatId: string,
     event: { type: string; content?: string; toolName?: string },
-    streamingController?: { update(text: string): Promise<void> } | null
+    streamingController: StreamingController | null,
+    accumulatedText: string
   ): Promise<void> {
     switch (event.type) {
       case 'text':
-        // 流式文本更新
-        if (streamingController && event.content) {
-          await streamingController.update(event.content)
+        // 流式文本更新（使用累积的完整文本）
+        if (streamingController && accumulatedText) {
+          await streamingController.update(accumulatedText)
         }
         break
       case 'tool_use':
@@ -190,20 +197,40 @@ export class Engine {
     const platform = this.platforms.get(msg.platform)
     if (!platform) return
 
+    // 立即发起表情反应（完全后台执行，不阻塞）
+    if (platform.react && platform.unreact && msg.messageId) {
+      const emoji = msg.platform === 'feishu' ? 'OK' : '👌'
+      platform.react(msg.chatId, msg.messageId, emoji)
+        .then(reactionId => {
+          if (reactionId) {
+            setTimeout(() => {
+              platform.unreact!(msg.chatId, msg.messageId!, reactionId).catch(() => {})
+            }, 500)
+          }
+        })
+        .catch(() => {})
+    }
+
+    // 立即处理命令（不等待表情）
+    return this.executeCommand(platform, msg.chatId, type, args)
+  }
+
+  /** 执行命令 */
+  private async executeCommand(platform: Platform, chatId: string, type: string, args?: string): Promise<void> {
     switch (type) {
       case 'clear':
-        this.sessions.clear(msg.platform, msg.chatId)
-        logger.info('Session cleared', { chatId: msg.chatId })
-        await platform.send(msg.chatId, '✅ 会话已清除')
+        this.sessions.clear(platform.name, chatId)
+        logger.info('Session cleared', { chatId })
+        await platform.send(chatId, '✅ 会话已清除')
         break
 
       case 'mode':
         if (args && ['default', 'acceptEdits', 'bypassPermissions', 'plan'].includes(args)) {
           this.currentMode = args as PermissionMode
           logger.info('Mode changed', { mode: args })
-          await platform.send(msg.chatId, `✅ 权限模式已设置为: ${args}`)
+          await platform.send(chatId, `✅ 权限模式已设置为: ${args}`)
         } else {
-          await platform.send(msg.chatId, `当前权限模式: ${this.currentMode}\n可用: default, acceptEdits, bypassPermissions, plan`)
+          await platform.send(chatId, `当前权限模式: ${this.currentMode}\n可用: default, acceptEdits, bypassPermissions, plan`)
         }
         break
 
@@ -211,22 +238,22 @@ export class Engine {
         if (args) {
           this.currentModel = args
           logger.info('Model changed', { model: args })
-          await platform.send(msg.chatId, `✅ 模型已设置为: ${args}`)
+          await platform.send(chatId, `✅ 模型已设置为: ${args}`)
         } else {
-          await platform.send(msg.chatId, `当前模型: ${this.currentModel}`)
+          await platform.send(chatId, `当前模型: ${this.currentModel}`)
         }
         break
 
       case 'status':
-        const session = this.sessions.get(msg.platform, msg.chatId)
+        const session = this.sessions.get(platform.name, chatId)
         const status = session
           ? `会话ID: ${session.agentSessionId || '无'}\n创建时间: ${session.createdAt.toLocaleString()}\n更新时间: ${session.updatedAt.toLocaleString()}`
           : '无活跃会话'
-        await platform.send(msg.chatId, `📊 状态\n模型: ${this.currentModel}\n模式: ${this.currentMode}\n${status}`)
+        await platform.send(chatId, `📊 状态\n模型: ${this.currentModel}\n模式: ${this.currentMode}\n${status}`)
         break
 
       case 'help':
-        await platform.send(msg.chatId, getHelpText(), { parseMode: 'Markdown' })
+        await platform.send(chatId, getHelpText(), { parseMode: 'Markdown' })
         break
     }
   }

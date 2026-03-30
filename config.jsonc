@@ -20,9 +20,9 @@
   },
   "projects": [
     {
-      "name": "my-project",
+      "name": "OriginiumMemory",
       "platform": "telegram",
-      "workDir": "."
+      "workDir": "D:/SourceCode/Personal/OriginiumMemory"
     },
     {
       "name": "my-project1",

@@ -160,12 +160,14 @@ export class TelegramPlatform implements Platform {
   }
 
   /** 对消息添加表情反应 */
-  async react(chatId: string, messageId: string, emoji: string): Promise<void> {
+  async react(chatId: string, messageId: string, emoji: string): Promise<string> {
     try {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       await this.bot.api.setMessageReaction(chatId, Number(messageId), [{ type: 'emoji', emoji }] as any)
+      return 'ok' // 返回标识表示成功
     } catch (error) {
       logger.error('Error reacting to Telegram message', { chatId, messageId, error: String(error) })
+      return ''
     }
   }
 
