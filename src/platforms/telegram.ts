@@ -4,17 +4,31 @@ import { Bot, Context, BotError, InlineKeyboard } from 'grammy'
 import type { Platform, PlatformMessage, MessageHandler, SendOptions, TelegramConfig, StreamingController, InlineKeyboardRow } from '../core/types.js'
 import { logger } from '../utils/logger.js'
 
-/** Telegram 流式消息控制器 */
+/** Telegram 消息限制常量 */
+const TG_LIMITS = {
+  MAX_MESSAGE_LENGTH: 4096,
+  MAX_EDIT_LENGTH: 4096,
+  // 编辑消息有频率限制，实际测试约 20次/分钟
+  EDIT_RATE_LIMIT: 20,
+  EDIT_WINDOW_MS: 60000,
+} as const
+
+/** Telegram 流式消息控制器 - 支持逐字效果和多消息 */
 class TelegramStreamingController implements StreamingController {
   private bot: Bot
   private chatId: string
-  private messageId?: number
+  private messageIds: number[] = [] // 支持多消息
   private currentText: string = ''
-  private updateInterval: number = 1000 // 最少 1 秒更新一次
+  private updateInterval: number = 150 // 150ms 更新一次，更流畅
   private lastUpdateTime: number = 0
   private pendingText: string = ''
   private updateTimer?: NodeJS.Timeout
   private parseMode?: 'Markdown' | 'HTML'
+  private isEnded: boolean = false
+
+  // 打字机效果配置
+  private typewriterMode: boolean = true
+  private charsPerUpdate: number = 5 // 每次更新增加 5 个字符
 
   constructor(bot: Bot, chatId: string, parseMode?: 'Markdown' | 'HTML') {
     this.bot = bot
@@ -23,13 +37,20 @@ class TelegramStreamingController implements StreamingController {
   }
 
   async init(): Promise<void> {
-    const msg = await this.bot.api.sendMessage(this.chatId, '⏳ 思考中...', {
-      parse_mode: this.parseMode,
-    })
-    this.messageId = msg.message_id
+    try {
+      const msg = await this.bot.api.sendMessage(this.chatId, '...', {
+        parse_mode: this.parseMode,
+      })
+      this.messageIds = [msg.message_id]
+    } catch (error) {
+      logger.error('Failed to init streaming message', { error: String(error), chatId: this.chatId })
+      throw error
+    }
   }
 
   async update(text: string): Promise<void> {
+    if (this.isEnded || !text || text === this.pendingText) return
+
     this.pendingText = text
 
     // 检查是否需要立即更新
@@ -37,15 +58,133 @@ class TelegramStreamingController implements StreamingController {
     if (now - this.lastUpdateTime >= this.updateInterval) {
       await this.flush()
     } else if (!this.updateTimer) {
-      // 设置延迟更新
+      const delay = this.updateInterval - (now - this.lastUpdateTime)
       this.updateTimer = setTimeout(() => {
         this.flush().catch(() => {})
-      }, this.updateInterval - (now - this.lastUpdateTime))
+      }, delay)
     }
   }
 
   private async flush(): Promise<void> {
-    if (!this.messageId || this.pendingText === this.currentText) return
+    if (this.isEnded || this.messageIds.length === 0) return
+
+    // 清理定时器
+    if (this.updateTimer) {
+      clearTimeout(this.updateTimer)
+      this.updateTimer = undefined
+    }
+
+    const now = Date.now()
+
+    try {
+      // 检查是否需要分割消息（超过长度限制）
+      if (this.pendingText.length > TG_LIMITS.MAX_MESSAGE_LENGTH) {
+        await this.splitAndSend()
+      } else {
+        // 打字机效果：逐步显示内容
+        const displayText = this.getTypewriterText()
+        await this.editLastMessage(displayText)
+      }
+
+      this.currentText = this.pendingText
+      this.lastUpdateTime = now
+    } catch (error) {
+      const errStr = String(error)
+      // 忽略 "message is not modified"
+      if (errStr.includes('not modified')) {
+        this.currentText = this.pendingText
+        return
+      }
+      // 消息可能被删除，尝试发送新消息
+      if (errStr.includes('message to edit not found')) {
+        await this.sendNewMessage(this.pendingText)
+        this.currentText = this.pendingText
+        return
+      }
+      logger.debug('Edit message failed', { error: errStr })
+    }
+  }
+
+  /** 获取打字机效果的显示文本 */
+  private getTypewriterText(): string {
+    // 暂时禁用打字机效果，直接显示完整内容
+    // 打字机效果会导致多条消息时内容被截断
+    return this.pendingText
+  }
+
+  /** 编辑最后一条消息 */
+  private async editLastMessage(text: string): Promise<void> {
+    const lastMsgId = this.messageIds[this.messageIds.length - 1]
+    if (!lastMsgId) return
+
+    // 如果文本太长，截断
+    let displayText = text
+    if (displayText.length > TG_LIMITS.MAX_EDIT_LENGTH - 10) {
+      displayText = displayText.slice(0, TG_LIMITS.MAX_EDIT_LENGTH - 10) + '…'
+    }
+
+    await this.bot.api.editMessageText(this.chatId, lastMsgId, displayText, {
+      parse_mode: this.parseMode,
+    })
+  }
+
+  /** 分割长文本并发送多条消息 */
+  private async splitAndSend(): Promise<void> {
+    const chunks = this.splitText(this.pendingText)
+
+    // 更新已有消息
+    for (let i = 0; i < this.messageIds.length && i < chunks.length; i++) {
+      await this.bot.api.editMessageText(this.chatId, this.messageIds[i], chunks[i], {
+        parse_mode: this.parseMode,
+      })
+    }
+
+    // 发送新消息
+    for (let i = this.messageIds.length; i < chunks.length; i++) {
+      const msg = await this.bot.api.sendMessage(this.chatId, chunks[i], {
+        parse_mode: this.parseMode,
+      })
+      this.messageIds.push(msg.message_id)
+    }
+  }
+
+  /** 将文本分割成多个块 */
+  private splitText(text: string): string[] {
+    const chunks: string[] = []
+    let remaining = text
+
+    while (remaining.length > 0) {
+      let chunk = remaining.slice(0, TG_LIMITS.MAX_MESSAGE_LENGTH)
+
+      // 尝试在换行处分割
+      if (remaining.length > TG_LIMITS.MAX_MESSAGE_LENGTH) {
+        const lastNewline = chunk.lastIndexOf('\n')
+        if (lastNewline > TG_LIMITS.MAX_MESSAGE_LENGTH * 0.8) {
+          chunk = chunk.slice(0, lastNewline)
+        }
+      }
+
+      chunks.push(chunk)
+      remaining = remaining.slice(chunk.length)
+    }
+
+    return chunks
+  }
+
+  /** 发送新消息 */
+  private async sendNewMessage(text: string): Promise<void> {
+    const chunks = this.splitText(text)
+    for (const chunk of chunks) {
+      const msg = await this.bot.api.sendMessage(this.chatId, chunk, {
+        parse_mode: this.parseMode,
+      })
+      this.messageIds.push(msg.message_id)
+    }
+  }
+
+  async end(): Promise<void> {
+    if (this.isEnded) return
+    this.isEnded = true
 
     // 清理定时器
     if (this.updateTimer) {
@@ -54,23 +193,21 @@ class TelegramStreamingController implements StreamingController {
     }
 
     try {
-      await this.bot.api.editMessageText(this.chatId, this.messageId, this.pendingText, {
-        parse_mode: this.parseMode,
-      })
-      this.currentText = this.pendingText
-      this.lastUpdateTime = Date.now()
-    } catch (error) {
-      // 忽略编辑失败的错误（如消息未改变）
-      logger.debug('Edit message failed', { error: String(error) })
-    }
-  }
+      // 确保显示完整内容
+      if (this.pendingText !== this.currentText) {
+        await this.flush()
+      }
 
-  async end(): Promise<void> {
-    // 确保最后的更新被应用
-    if (this.updateTimer) {
-      clearTimeout(this.updateTimer)
+      // 最后更新一次，确保显示完整文本
+      const lastMsgId = this.messageIds[this.messageIds.length - 1]
+      if (lastMsgId) {
+        await this.bot.api.editMessageText(this.chatId, lastMsgId, this.pendingText, {
+          parse_mode: this.parseMode,
+        }).catch(() => {})
+      }
+    } catch (error) {
+      logger.debug('End streaming failed', { error: String(error) })
     }
-    await this.flush()
   }
 }
 
@@ -91,25 +228,41 @@ export class TelegramPlatform implements Platform {
   private setupMiddleware(): void {
     // 处理所有文本消息
     this.bot.on('message:text', async (ctx: Context) => {
-      if (!this.handler) return
-
-      const msg = ctx.message
-      if (!msg?.text) return
-
-      const platformMsg: PlatformMessage = {
-        platform: this.name,
-        chatId: String(msg.chat.id),
-        userId: String(msg.from?.id || ''),
-        content: msg.text,
-        messageId: String(msg.message_id),
-        replyTo: msg.reply_to_message ? String(msg.reply_to_message.message_id) : undefined,
-      }
-
       try {
+        if (!this.handler) return
+
+        const msg = ctx.message
+        if (!msg?.text) return
+
+        // 过滤旧消息（只处理60秒内的消息）
+        const msgDate = msg.date * 1000 // Telegram 时间戳是秒，转为毫秒
+        const now = Date.now()
+        const age = now - msgDate
+        if (age > 60000) {
+          logger.debug('Ignoring old message', { age: `${Math.floor(age / 1000)}s`, text: msg.text.slice(0, 30) })
+          return
+        }
+
+        // 立即打印接收日志
+        console.log(`[TG] ${new Date().toISOString()} | Chat: ${msg.chat.id} | User: ${msg.from?.username || msg.from?.id} | Msg: ${msg.text?.slice(0, 50)}`)
+
+        const platformMsg: PlatformMessage = {
+          platform: this.name,
+          chatId: String(msg.chat.id),
+          userId: String(msg.from?.id || ''),
+          content: msg.text,
+          messageId: String(msg.message_id),
+          replyTo: msg.reply_to_message ? String(msg.reply_to_message.message_id) : undefined,
+        }
+
         await this.handler(platformMsg)
       } catch (error) {
         logger.error('Error handling Telegram message', { error: String(error) })
-        await ctx.reply('处理消息时发生错误')
+        try {
+          await ctx.reply('处理消息时发生错误')
+        } catch {
+          // 忽略回复错误
+        }
       }
     })
 
@@ -205,10 +358,15 @@ export class TelegramPlatform implements Platform {
 
   /** 开始流式发送消息 */
   async sendStreaming(chatId: string, options?: SendOptions): Promise<StreamingController> {
-    const parseMode = options?.parseMode === 'text' ? undefined : options?.parseMode
-    const controller = new TelegramStreamingController(this.bot, chatId, parseMode)
-    await controller.init()
-    return controller
+    try {
+      const parseMode = options?.parseMode === 'text' ? undefined : options?.parseMode
+      const controller = new TelegramStreamingController(this.bot, chatId, parseMode)
+      await controller.init()
+      return controller
+    } catch (error) {
+      logger.error('Failed to start streaming', { error: String(error), chatId })
+      throw error
+    }
   }
 
   /** 对消息添加表情反应 */

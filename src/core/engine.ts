@@ -2,11 +2,13 @@
 
 import { existsSync } from 'fs'
 import { isAbsolute, resolve } from 'path'
+import { homedir } from 'os'
 import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, StreamingController } from './types.js'
 import { SessionManager } from './session.js'
 import { parseCommand, getHelpText } from './command.js'
 import { logger } from '../utils/logger.js'
 import { DirHistory } from './dir-history.js'
+import { SkillRegistry, buildSkillInvocationPrompt, type Skill } from './skill.js'
 
 /** 引擎配置 */
 export interface EngineConfig {
@@ -28,6 +30,7 @@ export class Engine {
   private dirHistory: DirHistory
   private usageStats: Map<string, { requests: number; tokens: number; lastUsed: Date }>
   private activeChats: Set<string>
+  private skills: SkillRegistry
 
   constructor(config: EngineConfig) {
     this.sessions = new SessionManager()
@@ -48,6 +51,10 @@ export class Engine {
     }
     this.dirHistory.add(projectName, this.currentWorkDir)
 
+    // 初始化 skill 注册表
+    this.skills = new SkillRegistry()
+    this.skills.setDirs(this.getSkillDirs())
+
     this.usageStats = new Map()
     this.activeChats = new Set()
     logger.info('Engine initialized', {
@@ -58,6 +65,16 @@ export class Engine {
     })
   }
 
+  /** 获取 skill 目录（项目级 + 全局） */
+  private getSkillDirs(): string[] {
+    const dirs: string[] = []
+    // 项目级 skills
+    dirs.push(resolve(this.currentWorkDir, '.claude', 'skills'))
+    // 全局 skills
+    dirs.push(resolve(homedir(), '.claude', 'skills'))
+    return dirs
+  }
+
   /** 获取当前项目名称 */
   private getCurrentProject(): string {
     return this.appConfig.projects[0]?.name || 'default'
@@ -65,6 +82,7 @@ export class Engine {
 
   /** 处理平台消息 */
   async handleMessage(msg: PlatformMessage): Promise<void> {
+    try {
     const platform = this.platforms.get(msg.platform)
     if (!platform) {
       logger.error('Unknown platform', { platform: msg.platform })
@@ -110,6 +128,16 @@ export class Engine {
       return
     }
 
+    // 检查是否是 skill 调用（以 / 开头但不是内置命令）
+    if (msg.content.startsWith('/')) {
+      const skillName = msg.content.slice(1).split(' ')[0]
+      const skill = await this.skills.resolve(skillName)
+      if (skill) {
+        await this.handleSkill(msg, skill, msg.content.slice(skillName.length + 1).trim())
+        return
+      }
+    }
+
     // 检查是否有活跃的对话需要停止
     const chatKey = `${msg.platform}:${msg.chatId}`
     if (this.activeChats.has(chatKey)) {
@@ -117,6 +145,73 @@ export class Engine {
       await platform.send(msg.chatId, '⏳ 当前有对话正在进行，请等待完成或使用 /stop 停止')
       return
     }
+
+    // 处理普通对话
+    await this.processChat(msg)
+    } catch (error) {
+      logger.error('handleMessage error', { error: String(error), chatId: msg.chatId })
+      const platform = this.platforms.get(msg.platform)
+      if (platform) {
+        await platform.send(msg.chatId, `❌ 处理消息时出错: ${error}`)
+      }
+    }
+  }
+
+  /** 处理 Agent 事件 */
+  private async handleAgentEvent(
+    platform: Platform,
+    chatId: string,
+    event: { type: string; content?: string; toolName?: string },
+    streamingController: StreamingController | null,
+    accumulatedText: string
+  ): Promise<void> {
+    switch (event.type) {
+      case 'text':
+        // 流式文本更新（Agent 返回的是增量，引擎已累积为完整文本）
+        if (streamingController && accumulatedText) {
+          await streamingController.update(accumulatedText)
+        }
+        break
+      case 'tool_use':
+        logger.debug('Tool use', { tool: event.toolName })
+        await platform.send(chatId, `🔧 使用工具: ${event.toolName || 'unknown'}`)
+        break
+      case 'error':
+        logger.error('Agent event error', { content: event.content })
+        await platform.send(chatId, `❌ 错误: ${event.content || 'unknown'}`)
+        break
+      case 'done':
+        // 最终消息会在 chat 返回后处理
+        break
+    }
+  }
+
+  /** 处理 Skill 调用 */
+  private async handleSkill(msg: PlatformMessage, skill: Skill, args: string): Promise<void> {
+    const platform = this.platforms.get(msg.platform)
+    if (!platform) return
+
+    logger.info('Skill invoked', { name: skill.name, args })
+
+    // 构建 skill 提示
+    const prompt = buildSkillInvocationPrompt(skill, args ? [args] : [])
+
+    // 创建临时消息对象，将 skill 作为用户消息发送给 Agent
+    const skillMsg: PlatformMessage = {
+      ...msg,
+      content: prompt,
+    }
+
+    // 复用普通消息处理流程
+    await this.processChat(skillMsg)
+  }
+
+  /** 处理普通对话 */
+  private async processChat(msg: PlatformMessage): Promise<void> {
+    const platform = this.platforms.get(msg.platform)
+    if (!platform) return
+
+    const chatKey = `${msg.platform}:${msg.chatId}`
 
     // 获取项目配置
     const project = this.appConfig.projects.find(p => p.platform === msg.platform)
@@ -148,7 +243,7 @@ export class Engine {
     }
     // 同时添加表情反应（如果支持）
     if (platform.react && msg.messageId) {
-      const emoji = msg.platform === 'feishu' ? 'OnIt' : '👨‍💻'
+      const emoji = msg.platform === 'feishu' ? 'OnIt' : '👀'
       reactionId = await platform.react(msg.chatId, msg.messageId, emoji) ?? undefined
     }
 
@@ -170,13 +265,29 @@ export class Engine {
         msg.content,
         session.agentSessionId,
         async (event) => {
-          // 累积文本
+          // 检查是否被用户停止
+          if (!this.activeChats.has(chatKey)) {
+            // 用户已停止，忽略后续事件
+            return
+          }
+
+          // Agent 返回的是增量文本，直接累积
           if (event.type === 'text' && event.content) {
             accumulatedText += event.content
           }
           await this.handleAgentEvent(platform, msg.chatId, event, streamingController, accumulatedText)
         }
       )
+
+      // 检查是否被用户停止
+      if (!this.activeChats.has(chatKey)) {
+        logger.info('Chat was stopped by user, skipping result', { chatId: msg.chatId })
+        // 发送停止确认
+        if (streamingController) {
+          await streamingController.end()
+        }
+        return
+      }
 
       // 更新会话
       this.sessions.setAgentSessionId(msg.platform, msg.chatId, result.sessionId)
@@ -212,11 +323,16 @@ export class Engine {
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error)
       logger.error('Agent error', { chatId: msg.chatId, error: errMsg })
-      if (streamingController) {
-        await streamingController.update(`❌ 错误: ${errMsg}`)
-        await streamingController.end()
-      } else {
-        await platform.send(msg.chatId, `❌ 错误: ${errMsg}`)
+      console.error(`[ENGINE ERROR] Chat: ${msg.chatId}, Error: ${errMsg}`)
+      try {
+        if (streamingController) {
+          await streamingController.update(`❌ 错误: ${errMsg}`)
+          await streamingController.end()
+        } else {
+          await platform.send(msg.chatId, `❌ 错误: ${errMsg}`)
+        }
+      } catch (sendErr) {
+        logger.error('Failed to send error message', { error: String(sendErr) })
       }
       // 出错时也移除表情
       if (platform.unreact && msg.messageId) {
@@ -225,35 +341,6 @@ export class Engine {
     } finally {
       // 标记对话结束
       this.activeChats.delete(chatKey)
-    }
-  }
-
-  /** 处理 Agent 事件 */
-  private async handleAgentEvent(
-    platform: Platform,
-    chatId: string,
-    event: { type: string; content?: string; toolName?: string },
-    streamingController: StreamingController | null,
-    accumulatedText: string
-  ): Promise<void> {
-    switch (event.type) {
-      case 'text':
-        // 流式文本更新（使用累积的完整文本）
-        if (streamingController && accumulatedText) {
-          await streamingController.update(accumulatedText)
-        }
-        break
-      case 'tool_use':
-        logger.debug('Tool use', { tool: event.toolName })
-        await platform.send(chatId, `🔧 使用工具: ${event.toolName || 'unknown'}`)
-        break
-      case 'error':
-        logger.error('Agent event error', { content: event.content })
-        await platform.send(chatId, `❌ 错误: ${event.content || 'unknown'}`)
-        break
-      case 'done':
-        // 最终消息会在 chat 返回后处理
-        break
     }
   }
 
@@ -334,7 +421,7 @@ export class Engine {
 
       case 'skills':
         // 列出可用技能/工具
-        await platform.send(chatId, this.getSkillsText(), { parseMode: 'Markdown' })
+        await platform.send(chatId, await this.getSkillsText(), { parseMode: 'Markdown' })
         break
 
       case 'usage':
@@ -473,16 +560,49 @@ export class Engine {
   }
 
   /** 获取可用技能列表 */
-  private getSkillsText(): string {
-    return `🔧 *可用技能/工具*\n\n` +
-      `Claude Code 内置工具:\n` +
+  private async getSkillsText(): Promise<string> {
+    const skills = await this.skills.listAll()
+
+    let text = `🔧 *可用技能/工具*\n\n`
+
+    // Claude Code 内置工具
+    text += `*Claude Code 内置工具:*\n` +
       `• Bash - 执行 shell 命令\n` +
       `• Edit - 编辑文件\n` +
       `• Read - 读取文件\n` +
       `• Glob - 文件搜索\n` +
       `• Grep - 内容搜索\n` +
-      `• LS - 列出目录\n\n` +
-      `使用 "/mode plan" 可在执行前查看计划`
+      `• LS - 列出目录\n\n`
+
+    // 自定义 skills
+    if (skills.length === 0) {
+      text += `*自定义 Skills:* 无\n\n` +
+        `提示: 在 \`.claude/skills/\` 目录下创建 SKILL.md 文件添加自定义 skills`
+    } else {
+      text += `*自定义 Skills (${skills.length}个):*\n`
+
+      // 分组显示
+      const projectSkills = skills.filter(s => s.source !== 'skills')
+      const globalSkills = skills.filter(s => s.source === 'skills')
+
+      if (projectSkills.length > 0) {
+        text += `\n📁 项目级:\n`
+        for (const s of projectSkills) {
+          text += `  /${s.name} — ${s.description}\n`
+        }
+      }
+
+      if (globalSkills.length > 0) {
+        text += `\n🌐 全局:\n`
+        for (const s of globalSkills) {
+          text += `  /${s.name} — ${s.description}\n`
+        }
+      }
+
+      text += `\n💡 使用 "/<skill-name>" 调用 skill`
+    }
+
+    return text
   }
 
   /** 获取当前配置 */

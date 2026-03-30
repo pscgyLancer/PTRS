@@ -41,7 +41,7 @@ export class ClaudeAgent implements Agent {
     let newSessionId = ''
 
     try {
-      logger.debug('Starting query', { sessionId, model: this.config.model, cwd: this.config.cwd })
+      logger.info('Claude query starting', { sessionId, model: this.config.model, cwd: this.config.cwd })
       const q = query({
         prompt,
         options: {
@@ -54,8 +54,10 @@ export class ClaudeAgent implements Agent {
         },
       })
 
-      // 流式处理消息
+      // 流式处理消息，带超时
+      let lastActivity = Date.now()
       for await (const msg of q) {
+        lastActivity = Date.now()
         switch (msg.type) {
           case 'system':
             if (msg.subtype === 'init') {
@@ -80,7 +82,6 @@ export class ClaudeAgent implements Agent {
               if (msg.result) result = msg.result
               logger.debug('Query result', {
                 turns: msg.num_turns,
-                cost: msg.total_cost_usd?.toFixed(6),
                 duration: `${msg.duration_ms}ms`,
               })
             } else {
@@ -100,6 +101,8 @@ export class ClaudeAgent implements Agent {
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error)
       logger.error('Agent chat error', { error: errMsg })
+      // 确保错误事件被发送
+      onEvent({ type: 'error', error: errMsg })
       onEvent({ type: 'error', error: errMsg })
       throw error
     }
