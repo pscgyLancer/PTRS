@@ -141,6 +141,40 @@ export class FeishuPlatform implements Platform {
     }
   }
 
+  /** 对消息添加表情反应，返回 reaction_id */
+  async react(_chatId: string, messageId: string, emoji: string): Promise<string | void> {
+    try {
+      const res = await this.client.im.messageReaction.create({
+        path: {
+          message_id: messageId,
+        },
+        data: {
+          reaction_type: {
+            emoji_type: emoji,
+          },
+        },
+      })
+      return res.data?.reaction_id
+    } catch (error) {
+      logger.error('Error reacting to Feishu message', { messageId, error: String(error) })
+    }
+  }
+
+  /** 移除表情反应 */
+  async unreact(_chatId: string, messageId: string, reactionId?: string): Promise<void> {
+    if (!reactionId) return
+    try {
+      await this.client.im.messageReaction.delete({
+        path: {
+          message_id: messageId,
+          reaction_id: reactionId,
+        },
+      })
+    } catch (error) {
+      logger.error('Error removing reaction from Feishu message', { messageId, reactionId, error: String(error) })
+    }
+  }
+
   /** 停止平台 */
   async stop(): Promise<void> {
     logger.info('Feishu disconnected')

@@ -86,7 +86,11 @@ export class Engine {
     })
 
     // 发送"正在输入"提示
-    await platform.send(msg.chatId, '⏳ 正在处理...')
+    let reactionId: string | undefined
+    if (platform.react && msg.messageId) {
+      const emoji = msg.platform === 'feishu' ? '🫡' : '👨‍💻'
+      reactionId = await platform.react(msg.chatId, msg.messageId, emoji) ?? undefined
+    }
 
     const startTime = Date.now()
     try {
@@ -107,6 +111,11 @@ export class Engine {
         await platform.send(msg.chatId, result.result)
       }
 
+      // 移除表情反应
+      if (platform.unreact && msg.messageId) {
+        await platform.unreact(msg.chatId, msg.messageId, reactionId)
+      }
+
       const duration = Date.now() - startTime
       logger.info('Agent response completed', {
         chatId: msg.chatId,
@@ -117,6 +126,10 @@ export class Engine {
       const errMsg = error instanceof Error ? error.message : String(error)
       logger.error('Agent error', { chatId: msg.chatId, error: errMsg })
       await platform.send(msg.chatId, `❌ 错误: ${errMsg}`)
+      // 出错时也移除表情
+      if (platform.unreact && msg.messageId) {
+        await platform.unreact(msg.chatId, msg.messageId, reactionId)
+      }
     }
   }
 

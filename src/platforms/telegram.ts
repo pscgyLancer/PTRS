@@ -81,6 +81,25 @@ export class TelegramPlatform implements Platform {
     }
   }
 
+  /** 对消息添加表情反应 */
+  async react(chatId: string, messageId: string, emoji: string): Promise<void> {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      await this.bot.api.setMessageReaction(chatId, Number(messageId), [{ type: 'emoji', emoji }] as any)
+    } catch (error) {
+      logger.error('Error reacting to Telegram message', { chatId, messageId, error: String(error) })
+    }
+  }
+
+  /** 移除表情反应 */
+  async unreact(chatId: string, messageId: string): Promise<void> {
+    try {
+      await this.bot.api.setMessageReaction(chatId, Number(messageId), [])
+    } catch (error) {
+      logger.error('Error removing reaction from Telegram message', { chatId, messageId, error: String(error) })
+    }
+  }
+
   /** 停止平台 */
   async stop(): Promise<void> {
     await this.bot.stop()
