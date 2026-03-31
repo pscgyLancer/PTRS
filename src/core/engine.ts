@@ -475,8 +475,8 @@ export class Engine {
     const platform = this.platforms.get(msg.platform)
     if (!platform) return
 
-    // 立即发起表情反应（完全后台执行，不阻塞）
-    if (platform.react && platform.unreact && msg.messageId) {
+    // 立即发起表情反应（完全后台执行，不阻塞）— 回调消息不需要反应
+    if (!msg.isCallback && platform.react && platform.unreact && msg.messageId) {
       const emoji = msg.platform === 'feishu' ? 'OK' : '👌'
       platform.react(msg.chatId, msg.messageId, emoji)
         .then(reactionId => {
@@ -490,11 +490,12 @@ export class Engine {
     }
 
     // 立即处理命令（不等待表情）
-    return this.executeCommand(platform, msg.chatId, type, args)
+    return this.executeCommand(platform, msg, type, args)
   }
 
   /** 执行命令 */
-  private async executeCommand(platform: Platform, chatId: string, type: string, args?: string): Promise<void> {
+  private async executeCommand(platform: Platform, msg: PlatformMessage, type: string, args?: string): Promise<void> {
+    const chatId = msg.chatId
     const chatKey = `${platform.name}:${chatId}`
 
     // 飞书等支持卡片的平台，优先用原生卡片渲染
@@ -568,10 +569,18 @@ export class Engine {
 
         const footer = `\n\n💡 使用 \`/switch <序号>\` 切换会话`
 
-        await platform.send(chatId, `${header}\n\n${lines}${footer}`, {
-          parseMode: 'Markdown',
+        const text = `${header}\n\n${lines}${footer}`
+        const sendOptions = {
+          parseMode: 'Markdown' as const,
           inlineKeyboard: keyboard.length > 0 ? keyboard : undefined,
-        })
+        }
+
+        // 回调翻页时编辑原消息，否则发新消息
+        if (msg.isCallback && msg.messageId && platform.editMessage) {
+          await platform.editMessage(chatId, msg.messageId, text, sendOptions)
+        } else {
+          await platform.send(chatId, text, sendOptions)
+        }
         break
       }
 

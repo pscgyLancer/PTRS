@@ -1283,7 +1283,7 @@ export class FeishuPlatform implements Platform {
         }
 
         // 导航到会话列表
-        if (navCommand === '/sessions') {
+        if (navCommand.startsWith('/sessions')) {
           let page = 1
           const navArgs = navCommand.split(/\s+/)
           if (navArgs.length > 1) {

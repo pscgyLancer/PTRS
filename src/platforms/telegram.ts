@@ -306,6 +306,7 @@ export class TelegramPlatform implements Platform {
         content: `\[callback\]${data}`,
         messageId: String(msg.message_id),
         replyTo: undefined,
+        isCallback: true,
       }
 
       try {
@@ -377,6 +378,31 @@ export class TelegramPlatform implements Platform {
         try {
           const keyboard = this.buildInlineKeyboard(options?.inlineKeyboard)
           await this.bot.api.sendMessage(chatId, text, {
+            parse_mode: undefined,
+            reply_markup: keyboard,
+          })
+        } catch {
+          // 忽略
+        }
+      }
+    }
+  }
+
+  /** 编辑已有消息 */
+  async editMessage(chatId: string, messageId: string, text: string, options?: SendOptions): Promise<void> {
+    try {
+      const keyboard = this.buildInlineKeyboard(options?.inlineKeyboard)
+      await this.bot.api.editMessageText(chatId, Number(messageId), text, {
+        parse_mode: options?.parseMode === 'text' ? undefined : options?.parseMode,
+        reply_markup: keyboard,
+      })
+    } catch (error) {
+      logger.error('Error editing Telegram message', { chatId, messageId, error: String(error) })
+      // Markdown 解析失败时尝试纯文本
+      if (options?.parseMode === 'Markdown') {
+        try {
+          const keyboard = this.buildInlineKeyboard(options?.inlineKeyboard)
+          await this.bot.api.editMessageText(chatId, Number(messageId), text, {
             parse_mode: undefined,
             reply_markup: keyboard,
           })

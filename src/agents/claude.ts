@@ -41,7 +41,7 @@ export class ClaudeAgent implements Agent {
     let newSessionId = ''
 
     try {
-      logger.info('Claude query starting', { sessionId, model: this.config.model, cwd: this.config.cwd })
+      logger.info('Claude query starting', { sessionId, resume: sessionId || 'new', model: this.config.model, cwd: this.config.cwd })
       const q = query({
         prompt,
         options: {
