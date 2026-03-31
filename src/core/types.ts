@@ -63,7 +63,8 @@ export interface Platform {
   send(chatId: string, text: string, options?: SendOptions): Promise<void>
   sendStreaming?(chatId: string, options?: SendOptions): Promise<StreamingController>
   sendHelpCard?(chatId: string, groupKey?: string): Promise<void>
-  sendDirCard?(chatId: string, currentDir: string, history: string[]): Promise<void>
+  /** 以平台原生卡片样式发送命令结果（飞书用卡片，其他平台可不实现） */
+  sendCommandCard?(chatId: string, command: string, args?: string): Promise<boolean>
   react(chatId: string, messageId: string, emoji: string): Promise<string | void>
   unreact?(chatId: string, messageId: string, reactionId?: string): Promise<void>
   indicateTyping?(chatId: string): Promise<void>

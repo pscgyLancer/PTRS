@@ -497,6 +497,12 @@ export class Engine {
   private async executeCommand(platform: Platform, chatId: string, type: string, args?: string): Promise<void> {
     const chatKey = `${platform.name}:${chatId}`
 
+    // 飞书等支持卡片的平台，优先用原生卡片渲染
+    if (platform.sendCommandCard) {
+      const handled = await platform.sendCommandCard(chatId, type, args)
+      if (handled) return
+    }
+
     switch (type) {
       case 'new':
         // 创建新会话并可选地开始对话
@@ -517,32 +523,57 @@ export class Engine {
         }
         break
 
-      case 'sessions':
-        // 列出 Claude Code 历史会话
+      case 'sessions': {
+        // 列出 Claude Code 历史会话（支持分页）
         const agent2 = this.agents.get('claude')
-        if (agent2?.listSessions) {
-          const sessionList = await agent2.listSessions()
-          if (sessionList.length === 0) {
-            await platform.send(chatId, '📋 暂无历史会话')
-          } else {
-            const currentSid = this.sessions.get(platform.name, chatId)?.agentSessionId
-            const lines = sessionList.slice(0, 20).map((s, i) => {
-              const active = s.id === currentSid ? ' ✓' : ''
-              return `${i + 1}. ${s.summary}${active}\n   ${s.modifiedAt.toLocaleString()} | ${s.id.slice(0, 8)}...`
-            }).join('\n\n')
-            const keyboard = sessionList.slice(0, 20).map((s, i) => [{
-              text: `${s.id === currentSid ? '✓ ' : ''}${i + 1}. ${s.summary.slice(0, 20)}`,
-              callbackData: `/switch ${i + 1}`,
-            }])
-            await platform.send(chatId, `📋 Claude Code 历史会话 (${sessionList.length}):\n\n${lines}`, {
-              parseMode: 'Markdown',
-              inlineKeyboard: keyboard,
-            })
-          }
-        } else {
+        if (!agent2?.listSessions) {
           await platform.send(chatId, '📋 当前 Agent 不支持会话列表')
+          break
         }
+        const sessionList = await agent2.listSessions()
+        if (sessionList.length === 0) {
+          await platform.send(chatId, '📋 暂无历史会话')
+          break
+        }
+
+        const pageSize = 10
+        const totalPages = Math.ceil(sessionList.length / pageSize)
+        let page = 1
+        if (args) {
+          const p = parseInt(args, 10)
+          if (!isNaN(p) && p > 0) page = Math.min(p, totalPages)
+        }
+        const start = (page - 1) * pageSize
+        const pageItems = sessionList.slice(start, start + pageSize)
+        const currentSid = this.sessions.get(platform.name, chatId)?.agentSessionId
+
+        const lines = pageItems.map((s, i) => {
+          const idx = start + i + 1
+          const active = s.id === currentSid ? ' ✅' : ''
+          const time = s.modifiedAt.toLocaleString()
+          return `${idx}. ${s.summary}${active}\n   ${time}`
+        }).join('\n\n')
+
+        let header = `📋 *Claude Code 历史会话* (${sessionList.length})`
+        if (totalPages > 1) header += ` · 第 ${page}/${totalPages} 页`
+
+        // 分页按钮
+        const keyboard: { text: string; callbackData: string }[][] = []
+        if (totalPages > 1) {
+          const navRow: { text: string; callbackData: string }[] = []
+          if (page > 1) navRow.push({ text: '⬅ 上一页', callbackData: `/sessions ${page - 1}` })
+          if (page < totalPages) navRow.push({ text: '下一页 ➡', callbackData: `/sessions ${page + 1}` })
+          if (navRow.length) keyboard.push(navRow)
+        }
+
+        const footer = `\n\n💡 使用 \`/switch <序号>\` 切换会话`
+
+        await platform.send(chatId, `${header}\n\n${lines}${footer}`, {
+          parseMode: 'Markdown',
+          inlineKeyboard: keyboard.length > 0 ? keyboard : undefined,
+        })
         break
+      }
 
       case 'stop':
         // 停止当前对话（仅标记，实际停止由对话逻辑处理）
@@ -863,12 +894,6 @@ export class Engine {
     // 无参数 - 显示当前目录和历史
     if (!args) {
       const history = this.dirHistory.list(project)
-
-      // 飞书平台使用卡片渲染（按钮与路径同行）
-      if (platform.sendDirCard) {
-        await platform.sendDirCard(chatId, this.currentWorkDir, history)
-        return
-      }
 
       // 其他平台使用 inlineKeyboard
       let dirText = `📁 *当前工作目录*\n\`${this.currentWorkDir}\``

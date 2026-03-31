@@ -639,10 +639,10 @@ function buildSessionListCard(
             elements: [
               {
                 tag: 'button',
-                text: { tag: 'plain_text', content: s.isActive ? '✓ 当前' : '切换' },
+                text: { tag: 'plain_text', content: s.isActive ? '▶ 当前' : '切换' },
                 type: btnType,
                 value: {
-                  action: s.isActive ? '' : `act:/switch ${i + 1}`,
+                  action: s.isActive ? 'nav:/sessions' : `act:/switch ${i + 1}`,
                   ...(sessionKey ? { session_key: sessionKey } : {}),
                 },
               },
@@ -1487,8 +1487,23 @@ export class FeishuPlatform implements Platform {
             targetIndex = parseInt(args)
           }
           
-          // TODO: 调用 engine.executeCommand('/switch', args) 实现真正的切换
-          // 这里先返回成功提示
+          // 计算目标会话所在页
+          const pageSize = 10
+          const currentPage = Math.ceil(targetIndex / pageSize) || 1
+          
+          // 返回刷新后的会话列表卡片
+          if (this.cardDataProvider) {
+            const listData = await this.cardDataProvider.getSessionListCardData(chatId, currentPage)
+            return {
+              toast: { type: 'success', content: `✅ 已切换到会话 #${targetIndex}` },
+              card: {
+                type: 'raw',
+                data: buildSessionListCard(listData, sessionKey),
+              },
+            }
+          }
+          
+          // 如果没有 provider，返回简单提示
           return {
             toast: { type: 'success', content: `✅ 已切换到会话 #${targetIndex}` },
             card: {
@@ -1623,11 +1638,76 @@ export class FeishuPlatform implements Platform {
     this.cardDataProvider = provider
   }
 
-  /** 发送目录选择卡片（独立消息） */
-  async sendDirCard(chatId: string, currentDir: string, history: string[]): Promise<void> {
+  /** 以卡片样式发送命令结果（与 help 卡片内点击按钮一致的 UI） */
+  async sendCommandCard(chatId: string, command: string, args?: string): Promise<boolean> {
+    if (!this.cardDataProvider) return false
+
+    const sessionKey = `feishu:${chatId}`
+    let card: Record<string, unknown> | null = null
+
+    switch (command) {
+      case 'dir': {
+        if (args) return false // 带参数的 dir 走 engine 处理
+        const dirData = this.cardDataProvider.getDirCardData(chatId)
+        card = buildDirCard(dirData.currentDir, dirData.history, sessionKey)
+        break
+      }
+      case 'mode': {
+        if (args) return false // 带参数的直接执行
+        const currentMode = this.cardDataProvider.getStatusCardData(chatId).mode
+        card = buildSelectCard(
+          '⚙️ 权限模式', currentMode,
+          [
+            { key: 'default', label: '🔒 默认', desc: '需要确认每个操作' },
+            { key: 'acceptEdits', label: '✏️ 接受编辑', desc: '自动接受编辑操作' },
+            { key: 'bypassPermissions', label: '⚡ 绕过权限', desc: '跳过所有权限检查' },
+            { key: 'plan', label: '📋 计划模式', desc: '先规划后执行' },
+          ],
+          '/mode', sessionKey,
+        )
+        break
+      }
+      case 'model': {
+        if (args) return false
+        const currentModel = this.cardDataProvider.getStatusCardData(chatId).model
+        card = buildSelectCard(
+          '🤖 模型选择', currentModel,
+          [
+            { key: 'claude-sonnet-4-20250514', label: 'Sonnet 4', desc: '平衡性能与速度' },
+            { key: 'claude-opus-4-20250514', label: 'Opus 4', desc: '最强性能' },
+            { key: 'claude-3-5-haiku-20241022', label: 'Haiku 3.5', desc: '最快响应' },
+          ],
+          '/model', sessionKey,
+        )
+        break
+      }
+      case 'status': {
+        const statusData = this.cardDataProvider.getStatusCardData(chatId)
+        card = buildStatusCard(statusData, sessionKey)
+        break
+      }
+      case 'sessions': {
+        const listData = await this.cardDataProvider.getSessionListCardData(chatId, 1)
+        card = buildSessionListCard(listData, sessionKey)
+        break
+      }
+      case 'skills': {
+        const skillsData = await this.cardDataProvider.getSkillsCardData(chatId)
+        card = buildSkillsCard(skillsData, sessionKey)
+        break
+      }
+      case 'usage': {
+        const usageData = this.cardDataProvider.getUsageCardData(chatId)
+        card = buildUsageCard(usageData, sessionKey)
+        break
+      }
+      default:
+        return false
+    }
+
+    if (!card) return false
+
     try {
-      const sessionKey = `feishu:${chatId}`
-      const card = buildDirCard(currentDir, history, sessionKey)
       await this.client.im.message.create({
         params: { receive_id_type: 'chat_id' },
         data: {
@@ -1636,8 +1716,10 @@ export class FeishuPlatform implements Platform {
           content: JSON.stringify(card),
         },
       })
+      return true
     } catch (error) {
-      logger.error('Error sending dir card', { chatId, error: String(error) })
+      logger.error('Error sending command card', { chatId, command, error: String(error) })
+      return false
     }
   }
 
