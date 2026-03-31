@@ -447,7 +447,7 @@ export class Engine {
             { key: 'plan', label: '📋 计划模式', desc: '先制定计划再执行' },
           ]
 
-          let modeText = `📊 *当前权限模式*\n▶️ ${this.currentMode}\n\n*点击按钮切换模式:*`
+          let modeText = `📊 *当前权限模式*\n▶️ ${this.currentMode}\n\n*可用模式:*`
 
           // 构建 InlineKeyboard，每行2个按钮
           const keyboard: { text: string; callbackData: string }[][] = []
@@ -484,7 +484,7 @@ export class Engine {
             { key: 'claude-haiku-4-5-20251001', label: 'Haiku 4.5' },
           ]
 
-          let modelText = `📊 *当前模型*\n▶️ ${this.currentModel}\n\n*点击按钮切换模型:*`
+          let modelText = `📊 *当前模型*\n▶️ ${this.currentModel}\n\n*可用模型:*`
 
           // 构建 InlineKeyboard
           const keyboard: { text: string; callbackData: string }[][] = []
@@ -629,7 +629,7 @@ export class Engine {
           const marker = dir === this.currentWorkDir ? '▶️' : `${i + 1}.`
           dirText += `\n${marker} \`${dir}\``
         })
-        dirText += `\n\n*点击按钮快速切换:*`
+        dirText += `\n\n*快速切换:*`
 
         // 每行4个按钮
         for (let i = 0; i < history.length; i += 4) {

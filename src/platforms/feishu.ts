@@ -1,8 +1,105 @@
 // 飞书平台实现
 
 import * as lark from '@larksuiteoapi/node-sdk'
-import type { Platform, PlatformMessage, MessageHandler, SendOptions, FeishuConfig } from '../core/types.js'
+import type { Platform, PlatformMessage, MessageHandler, SendOptions, FeishuConfig, StreamingController } from '../core/types.js'
 import { logger } from '../utils/logger.js'
+
+/** 构建飞书卡片 JSON */
+function buildCard(markdown: string): string {
+  return JSON.stringify({
+    config: { wide_screen_mode: true },
+    elements: [{ tag: 'markdown', content: markdown }],
+  })
+}
+
+/** 飞书流式消息控制器 - 通过卡片 + patch 实现 */
+class FeishuStreamingController implements StreamingController {
+  private client: lark.Client
+  private chatId: string
+  private messageId?: string
+  private currentText = ''
+  private pendingText = ''
+  private updateTimer?: NodeJS.Timeout
+  private isEnded = false
+  private lastUpdateTime = 0
+  private readonly updateInterval = 200 // 200ms，飞书限制 5 QPS
+
+  constructor(client: lark.Client, chatId: string) {
+    this.client = client
+    this.chatId = chatId
+  }
+
+  async init(): Promise<void> {
+    try {
+      const res = await this.client.im.message.create({
+        params: { receive_id_type: 'chat_id' },
+        data: {
+          receive_id: this.chatId,
+          msg_type: 'interactive',
+          content: buildCard('...'),
+        },
+      })
+      this.messageId = res.data?.message_id
+    } catch (error) {
+      logger.error('Failed to init feishu streaming', { error: String(error), chatId: this.chatId })
+      throw error
+    }
+  }
+
+  async update(text: string): Promise<void> {
+    if (this.isEnded || !text || text === this.pendingText) return
+    this.pendingText = text
+
+    const now = Date.now()
+    if (now - this.lastUpdateTime >= this.updateInterval) {
+      await this.flush()
+    } else if (!this.updateTimer) {
+      const delay = this.updateInterval - (now - this.lastUpdateTime)
+      this.updateTimer = setTimeout(() => {
+        this.flush().catch(() => {})
+      }, delay)
+    }
+  }
+
+  private async flush(): Promise<void> {
+    if (this.isEnded || !this.messageId) return
+
+    if (this.updateTimer) {
+      clearTimeout(this.updateTimer)
+      this.updateTimer = undefined
+    }
+
+    try {
+      await this.client.im.message.patch({
+        path: { message_id: this.messageId },
+        data: { content: buildCard(this.pendingText) },
+      })
+      this.currentText = this.pendingText
+      this.lastUpdateTime = Date.now()
+    } catch (error) {
+      const errStr = String(error)
+      if (errStr.includes('not modified')) {
+        this.currentText = this.pendingText
+        return
+      }
+      logger.debug('Feishu patch failed', { error: errStr })
+    }
+  }
+
+  async end(): Promise<void> {
+    if (this.isEnded) return
+    this.isEnded = true
+
+    if (this.updateTimer) {
+      clearTimeout(this.updateTimer)
+      this.updateTimer = undefined
+    }
+
+    if (this.pendingText !== this.currentText) {
+      await this.flush()
+    }
+  }
+}
 
 /** 飞书平台 */
 export class FeishuPlatform implements Platform {
@@ -141,12 +238,29 @@ export class FeishuPlatform implements Platform {
   }
 
   /** 发送消息 */
-  async send(chatId: string, text: string, _options?: SendOptions): Promise<void> {
+  async send(chatId: string, text: string, options?: SendOptions): Promise<void> {
     try {
+      // 有 inlineKeyboard 时用卡片消息，将按钮渲染为命令列表
+      if (options?.inlineKeyboard?.length) {
+        const commands = options.inlineKeyboard
+          .flat()
+          .map(btn => `\`${btn.callbackData || btn.text}\`  ${btn.text}`)
+          .join('\n')
+        const markdown = `${text}\n\n${commands}`
+
+        await this.client.im.message.create({
+          params: { receive_id_type: 'chat_id' },
+          data: {
+            receive_id: chatId,
+            msg_type: 'interactive',
+            content: buildCard(markdown),
+          },
+        })
+        return
+      }
+
       await this.client.im.message.create({
-        params: {
-          receive_id_type: 'chat_id',
-        },
+        params: { receive_id_type: 'chat_id' },
         data: {
           receive_id: chatId,
           msg_type: 'text',
@@ -156,6 +270,13 @@ export class FeishuPlatform implements Platform {
     } catch (error) {
       logger.error('Error sending Feishu message', { chatId, error: String(error) })
     }
+  }
+
+  /** 开始流式发送消息 */
+  async sendStreaming(chatId: string, _options?: SendOptions): Promise<StreamingController> {
+    const controller = new FeishuStreamingController(this.client, chatId)
+    await controller.init()
+    return controller
   }
 
   /** 对消息添加表情反应，返回 reaction_id */
