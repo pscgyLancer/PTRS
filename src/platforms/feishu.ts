@@ -1,14 +1,199 @@
 // 飞书平台实现
 
 import * as lark from '@larksuiteoapi/node-sdk'
-import type { Platform, PlatformMessage, MessageHandler, SendOptions, FeishuConfig, StreamingController } from '../core/types.js'
+import type { Platform, PlatformMessage, MessageHandler, SendOptions, FeishuConfig, StreamingController, InlineKeyboardRow } from '../core/types.js'
 import { logger } from '../utils/logger.js'
 
-/** 构建飞书卡片 JSON */
-function buildCard(markdown: string): string {
-  return JSON.stringify({
+// ============== 帮助卡片类型定义 ==============
+
+interface HelpCardItem {
+  command: string
+  desc: string
+  action: string
+}
+
+interface HelpCardGroup {
+  key: string
+  title: string
+  items: HelpCardItem[]
+}
+
+const helpGroups: HelpCardGroup[] = [
+  {
+    key: 'session',
+    title: '💬 会话管理',
+    items: [
+      { command: '/new', desc: '创建新会话', action: 'cmd:/new' },
+      { command: '/sessions', desc: '列出活跃会话', action: 'cmd:/sessions' },
+      { command: '/clear', desc: '清除当前会话', action: 'cmd:/clear' },
+      { command: '/stop', desc: '停止对话', action: 'cmd:/stop' },
+    ],
+  },
+  {
+    key: 'config',
+    title: '⚙️ 配置设置',
+    items: [
+      { command: '/mode', desc: '设置权限模式', action: 'cmd:/mode' },
+      { command: '/model', desc: '设置模型', action: 'cmd:/model' },
+      { command: '/dir', desc: '切换工作目录', action: 'cmd:/dir' },
+    ],
+  },
+  {
+    key: 'info',
+    title: '📊 信息查看',
+    items: [
+      { command: '/status', desc: '查看当前状态', action: 'cmd:/status' },
+      { command: '/usage', desc: '查看使用统计', action: 'cmd:/usage' },
+      { command: '/skills', desc: '列出可用技能', action: 'cmd:/skills' },
+      { command: '/help', desc: '显示此帮助', action: 'cmd:/help' },
+    ],
+  },
+]
+
+const defaultGroupKey = 'session'
+
+/** 构建飞书帮助卡片对象（用于回调响应） */
+function buildHelpCardMap(groupKey: string = defaultGroupKey, sessionKey?: string): Record<string, unknown> {
+  const normalizedKey = groupKey.toLowerCase().trim()
+  const currentGroup = helpGroups.find(g => g.key === normalizedKey) || helpGroups[0]
+
+  const elements: Record<string, unknown>[] = []
+
+  // 1. 构建分组标签按钮行（使用 column_set 实现等宽布局）
+  const tabColumns = helpGroups.map(group => {
+    const isActive = group.key === currentGroup.key
+    return {
+      tag: 'column',
+      width: 'weighted',
+      weight: 1,
+      vertical_align: 'center',
+      horizontal_align: 'center',
+      elements: [
+        {
+          tag: 'button',
+          text: { tag: 'plain_text', content: group.title },
+          type: isActive ? 'primary' : 'default',
+          value: {
+            action: `nav:/help ${group.key}`,
+            ...(sessionKey ? { session_key: sessionKey } : {}),
+          },
+        },
+      ],
+    }
+  })
+
+  elements.push({
+    tag: 'column_set',
+    flex_mode: 'none',
+    columns: tabColumns,
+  })
+
+  // 2. 添加分隔线
+  elements.push({ tag: 'hr' })
+
+  // 3. 构建命令列表（使用 column_set 实现左文字右按钮布局）
+  for (const item of currentGroup.items) {
+    elements.push({
+      tag: 'column_set',
+      flex_mode: 'none',
+      columns: [
+        {
+          tag: 'column',
+          width: 'weighted',
+          weight: 5,
+          vertical_align: 'center',
+          elements: [
+            {
+              tag: 'markdown',
+              content: `**${item.command}**  ${item.desc}`,
+            },
+          ],
+        },
+        {
+          tag: 'column',
+          width: 'auto',
+          vertical_align: 'center',
+          elements: [
+            {
+              tag: 'button',
+              text: { tag: 'plain_text', content: '▶ 执行' },
+              type: 'primary',
+              value: {
+                action: item.action,
+                ...(sessionKey ? { session_key: sessionKey } : {}),
+              },
+            },
+          ],
+        },
+      ],
+    })
+  }
+
+  // 4. 添加提示
+  elements.push({
+    tag: 'markdown',
+    content: '> 💡 提示：点击按钮执行操作，切换标签查看更多命令',
+  })
+
+  return {
+    schema: '2.0',
     config: { wide_screen_mode: true },
-    elements: [{ tag: 'markdown', content: markdown }],
+    header: {
+      title: { tag: 'plain_text', content: '🤖 AI-IM Bridge 帮助中心' },
+      template: 'blue',
+    },
+    body: {
+      elements,
+    },
+  }
+}
+
+/** 构建飞书帮助卡片 JSON（用于发送消息） */
+function buildHelpCard(groupKey: string = defaultGroupKey, sessionKey?: string): string {
+  return JSON.stringify(buildHelpCardMap(groupKey, sessionKey))
+}
+
+/** 将 inlineKeyboard 转为飞书卡片 column_set 元素（Schema V2 不支持 action 标签） */
+function buildActions(keyboard: InlineKeyboardRow[], sessionKey?: string): Record<string, unknown>[] {
+  return keyboard.map(row => {
+    const columns = row.map(btn => ({
+      tag: 'column',
+      width: 'weighted',
+      weight: 1,
+      vertical_align: 'center',
+      horizontal_align: 'center',
+      elements: [
+        {
+          tag: 'button',
+          text: { tag: 'plain_text', content: btn.text },
+          type: 'default',
+          value: {
+            action: `cmd:${btn.callbackData || btn.text}`,
+            ...(sessionKey ? { session_key: sessionKey } : {}),
+          },
+        },
+      ],
+    }))
+    return {
+      tag: 'column_set',
+      flex_mode: 'none',
+      columns,
+    }
+  })
+}
+
+/** 构建飞书卡片 JSON */
+function buildCard(markdown: string, keyboard?: InlineKeyboardRow[], sessionKey?: string): string {
+  const elements: Record<string, unknown>[] = [{ tag: 'markdown', content: markdown }]
+  if (keyboard?.length) {
+    elements.push(...buildActions(keyboard, sessionKey))
+  }
+  return JSON.stringify({
+    schema: '2.0',
+    config: { wide_screen_mode: true },
+    body: {
+      elements,
+    },
   })
 }
 
@@ -19,6 +204,7 @@ class FeishuStreamingController implements StreamingController {
   private messageId?: string
   private currentText = ''
   private pendingText = ''
+  private toolNames: string[] = []
   private updateTimer?: NodeJS.Timeout
   private isEnded = false
   private lastUpdateTime = 0
@@ -31,12 +217,13 @@ class FeishuStreamingController implements StreamingController {
 
   async init(): Promise<void> {
     try {
+      const sessionKey = `feishu:${this.chatId}`
       const res = await this.client.im.message.create({
         params: { receive_id_type: 'chat_id' },
         data: {
           receive_id: this.chatId,
           msg_type: 'interactive',
-          content: buildCard('...'),
+          content: buildCard('...', undefined, sessionKey),
         },
       })
       this.messageId = res.data?.message_id
@@ -61,6 +248,28 @@ class FeishuStreamingController implements StreamingController {
     }
   }
 
+  /** 追加工具使用通知 */
+  async appendToolUse(toolName: string): Promise<void> {
+    if (this.isEnded) return
+    this.toolNames.push(toolName)
+    // 触发一次 flush 以更新卡片
+    const now = Date.now()
+    if (now - this.lastUpdateTime >= this.updateInterval) {
+      await this.flush()
+    }
+  }
+
+  /** 构建包含工具通知的卡片内容 */
+  private buildContent(): string {
+    let markdown = this.pendingText || '...'
+    if (this.toolNames.length > 0) {
+      const toolLine = this.toolNames.map(t => `\`${t}\``).join(' → ')
+      markdown = `🔧 ${toolLine}\n\n---\n\n${markdown}`
+    }
+    const sessionKey = `feishu:${this.chatId}`
+    return buildCard(markdown, undefined, sessionKey)
+  }
+
   private async flush(): Promise<void> {
     if (this.isEnded || !this.messageId) return
 
@@ -72,7 +281,7 @@ class FeishuStreamingController implements StreamingController {
     try {
       await this.client.im.message.patch({
         path: { message_id: this.messageId },
-        data: { content: buildCard(this.pendingText) },
+        data: { content: this.buildContent() },
       })
       this.currentText = this.pendingText
       this.lastUpdateTime = Date.now()
@@ -95,7 +304,7 @@ class FeishuStreamingController implements StreamingController {
       this.updateTimer = undefined
     }
 
-    if (this.pendingText !== this.currentText) {
+    if (this.pendingText !== this.currentText || this.toolNames.length > 0) {
       await this.flush()
     }
   }
@@ -136,6 +345,9 @@ export class FeishuPlatform implements Platform {
       'im.message.receive_v1': async (data) => {
         await this.handleMessage(data)
         return {}
+      },
+      'card.action.trigger': async (data: unknown) => {
+        return await this.handleCardAction(data)
       },
     })
 
@@ -207,6 +419,99 @@ export class FeishuPlatform implements Platform {
     }
   }
 
+  /** 处理卡片按钮回调 */
+  private async handleCardAction(data: unknown): Promise<Record<string, unknown> | undefined> {
+    if (!this.handler) return undefined
+
+    // 打印原始数据用于调试
+    logger.debug('Card action raw data', { data: JSON.stringify(data, null, 2) })
+
+    try {
+      // 飞书卡片回调结构 - 扁平结构，不在 event 下
+      const raw = data as Record<string, unknown>
+      const contextData = raw?.context as Record<string, unknown> | undefined
+      const operatorData = raw?.operator as Record<string, unknown> | undefined
+      const actionData = raw?.action as Record<string, unknown> | undefined
+
+      // 从 context 获取 chatId
+      let chatId = contextData?.open_chat_id as string || ''
+
+      // 从 operator 获取 userId
+      let userId = operatorData?.open_id as string || ''
+
+      // 从 action.value 获取 action 和 sessionKey
+      const actionValue = actionData?.value as Record<string, string> | undefined
+      const actionStr = actionValue?.action || ''
+      const sessionKey = actionValue?.session_key || ''
+
+      if (!actionStr) {
+        logger.warn('Card action missing action value', { data: JSON.stringify(data) })
+        return undefined
+      }
+
+      // 如果 chatId 为空，使用 userId（私聊场景）
+      if (!chatId) {
+        chatId = userId
+      }
+
+      logger.info('Card action', { chatId, userId, action: actionStr, sessionKey })
+
+      // 处理导航命令 (nav:)
+      if (actionStr.startsWith('nav:')) {
+        const navCommand = actionStr.slice(4) // 去掉 "nav:" 前缀
+        logger.info('Card navigation', { chatId, userId, command: navCommand })
+
+        // 导航到指定的帮助分组 - 返回新卡片内容
+        if (navCommand.startsWith('/help')) {
+          const groupKey = navCommand.replace('/help', '').trim()
+          return {
+            toast: { type: 'info', content: '已切换分组' },
+            card: {
+              type: 'raw',
+              data: buildHelpCardMap(groupKey || undefined, sessionKey),
+            },
+          }
+        }
+
+        // 其他导航命令
+        const platformMsg: PlatformMessage = {
+          platform: this.name,
+          chatId,
+          userId,
+          content: `[callback]${navCommand}`,
+        }
+        await this.handler(platformMsg)
+        return { toast: { type: 'info', content: `导航: ${navCommand}` } }
+      }
+
+      // 处理命令 (cmd:)
+      if (actionStr.startsWith('cmd:')) {
+        const command = actionStr.slice(4) // 去掉 "cmd:" 前缀
+        logger.info('Card action received', { chatId, userId, command })
+
+        // 包装为 [callback] 消息，复用 engine 回调逻辑
+        const platformMsg: PlatformMessage = {
+          platform: this.name,
+          chatId,
+          userId,
+          content: `[callback]${command}`,
+        }
+
+        await this.handler(platformMsg)
+
+        // 返回更新后的卡片（显示已选择）
+        return {
+          toast: { type: 'info', content: `已执行: ${command}` },
+        }
+      }
+
+      return undefined
+    } catch (error) {
+      logger.error('Error handling card action', { error: String(error) })
+      return undefined
+    }
+  }
+
   /** 解析消息内容 */
   private parseContent(content: string, messageType?: string): string {
     if (messageType !== 'text' && messageType !== 'post') {
@@ -237,34 +542,16 @@ export class FeishuPlatform implements Platform {
     return ''
   }
 
-  /** 发送消息 */
+  /** 发送消息（飞书统一使用卡片） */
   async send(chatId: string, text: string, options?: SendOptions): Promise<void> {
+    const sessionKey = `feishu:${chatId}`
     try {
-      // 有 inlineKeyboard 时用卡片消息，将按钮渲染为命令列表
-      if (options?.inlineKeyboard?.length) {
-        const commands = options.inlineKeyboard
-          .flat()
-          .map(btn => `\`${btn.callbackData || btn.text}\`  ${btn.text}`)
-          .join('\n')
-        const markdown = `${text}\n\n${commands}`
-
-        await this.client.im.message.create({
-          params: { receive_id_type: 'chat_id' },
-          data: {
-            receive_id: chatId,
-            msg_type: 'interactive',
-            content: buildCard(markdown),
-          },
-        })
-        return
-      }
-
       await this.client.im.message.create({
         params: { receive_id_type: 'chat_id' },
         data: {
           receive_id: chatId,
-          msg_type: 'text',
-          content: JSON.stringify({ text }),
+          msg_type: 'interactive',
+          content: buildCard(text, options?.inlineKeyboard, sessionKey),
         },
       })
     } catch (error) {
@@ -321,5 +608,22 @@ export class FeishuPlatform implements Platform {
   /** 飞书不支持"正在输入"状态，此方法为空实现 */
   async indicateTyping(_chatId: string): Promise<void> {
     // 飞书暂无此功能
+  }
+
+  /** 发送帮助卡片 */
+  async sendHelpCard(chatId: string, groupKey?: string): Promise<void> {
+    try {
+      const sessionKey = `feishu:${chatId}`
+      await this.client.im.message.create({
+        params: { receive_id_type: 'chat_id' },
+        data: {
+          receive_id: chatId,
+          msg_type: 'interactive',
+          content: buildHelpCard(groupKey, sessionKey),
+        },
+      })
+    } catch (error) {
+      logger.error('Error sending help card', { chatId, error: String(error) })
+    }
   }
 }

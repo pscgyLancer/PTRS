@@ -49,6 +49,8 @@ export interface PlatformMessage {
 /** 流式发送控制器 */
 export interface StreamingController {
   update(text: string): Promise<void>
+  /** 追加工具使用通知到卡片（可选，不支持则忽略） */
+  appendToolUse?(toolName: string): Promise<void>
   end(): Promise<void>
 }
 
@@ -58,6 +60,7 @@ export interface Platform {
   start(handler: MessageHandler): Promise<void>
   send(chatId: string, text: string, options?: SendOptions): Promise<void>
   sendStreaming?(chatId: string, options?: SendOptions): Promise<StreamingController>
+  sendHelpCard?(chatId: string, groupKey?: string): Promise<void>
   react(chatId: string, messageId: string, emoji: string): Promise<string | void>
   unreact?(chatId: string, messageId: string, reactionId?: string): Promise<void>
   indicateTyping?(chatId: string): Promise<void>

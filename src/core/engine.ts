@@ -174,7 +174,12 @@ export class Engine {
         break
       case 'tool_use':
         logger.debug('Tool use', { tool: event.toolName })
-        await platform.send(chatId, `🔧 使用工具: ${event.toolName || 'unknown'}`)
+        // 如果有流式控制器且支持 appendToolUse，整合到卡片中
+        if (streamingController?.appendToolUse) {
+          await streamingController.appendToolUse(event.toolName || 'unknown')
+        } else {
+          await platform.send(chatId, `🔧 使用工具: ${event.toolName || 'unknown'}`)
+        }
         break
       case 'error':
         logger.error('Agent event error', { content: event.content })
@@ -527,7 +532,12 @@ export class Engine {
         break
 
       case 'help':
-        await platform.send(chatId, getHelpText(), { parseMode: 'Markdown' })
+        // 如果是飞书平台且支持帮助卡片，使用卡片发送
+        if (platform.name === 'feishu' && 'sendHelpCard' in platform) {
+          await (platform as { sendHelpCard: (chatId: string, groupKey?: string) => Promise<void> }).sendHelpCard(chatId, args)
+        } else {
+          await platform.send(chatId, getHelpText(), { parseMode: 'Markdown' })
+        }
         break
     }
   }
