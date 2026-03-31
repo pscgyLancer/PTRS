@@ -231,6 +231,26 @@ export class Engine {
       const callbackContent = msg.content.replace('[callback]', '').trim()
       logger.info('Callback received', { content: callbackContent })
 
+      // 处理帮助菜单分组切换 (help:xxx)
+      if (callbackContent.startsWith('help:')) {
+        const groupKey = callbackContent.replace('help:', '').trim()
+        const platform = this.platforms.get(msg.platform)
+        if (platform?.sendHelpMenu) {
+          await platform.sendHelpMenu(msg.chatId, groupKey)
+          return
+        }
+      }
+
+      // 处理帮助菜单快捷命令 (act:/xxx)
+      if (callbackContent.startsWith('act:')) {
+        const actionContent = callbackContent.replace('act:', '').trim()
+        const callbackCmd = parseCommand(actionContent)
+        if (callbackCmd.isCommand) {
+          await this.handleCommand(msg, callbackCmd.type!, callbackCmd.args)
+          return
+        }
+      }
+
       // 解析回调内容是否为命令
       const callbackCmd = parseCommand(callbackContent)
       if (callbackCmd.isCommand) {
@@ -728,10 +748,16 @@ export class Engine {
         break
 
       case 'help':
-        // 如果是飞书平台且支持帮助卡片，使用卡片发送
+        // 飞书平台使用帮助卡片
         if (platform.name === 'feishu' && 'sendHelpCard' in platform) {
           await (platform as { sendHelpCard: (chatId: string, groupKey?: string) => Promise<void> }).sendHelpCard(chatId, args)
-        } else {
+        }
+        // Telegram 平台使用交互式帮助菜单
+        else if (platform.name === 'telegram' && 'sendHelpMenu' in platform) {
+          await (platform as { sendHelpMenu: (chatId: string, groupKey?: string) => Promise<void> }).sendHelpMenu(chatId, args)
+        }
+        // 其他平台使用纯文本帮助
+        else {
           await platform.send(chatId, getHelpText(), { parseMode: 'Markdown' })
         }
         break

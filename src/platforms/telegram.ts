@@ -5,6 +5,61 @@ import { HttpsProxyAgent } from 'https-proxy-agent'
 import type { Platform, PlatformMessage, MessageHandler, SendOptions, TelegramConfig, StreamingController, InlineKeyboardRow } from '../core/types.js'
 import { logger } from '../utils/logger.js'
 
+// ============== 帮助菜单类型定义 ==============
+
+interface HelpMenuItem {
+  command: string
+  desc: string
+  action: string
+}
+
+interface HelpMenuGroup {
+  key: string
+  title: string
+  items: HelpMenuItem[]
+}
+
+/** 帮助菜单分组定义 */
+const helpMenuGroups: HelpMenuGroup[] = [
+  {
+    key: 'session',
+    title: '💬 会话',
+    items: [
+      { command: '/new', desc: '创建新会话', action: 'act:/new' },
+      { command: '/sessions', desc: '列出活跃会话', action: 'act:/sessions' },
+      { command: '/clear', desc: '清除当前会话', action: 'act:/clear' },
+      { command: '/stop', desc: '停止对话', action: 'act:/stop' },
+      { command: '/switch', desc: '切换会话', action: 'act:/switch' },
+    ],
+  },
+  {
+    key: 'config',
+    title: '⚙️ 配置',
+    items: [
+      { command: '/mode', desc: '设置权限模式', action: 'act:/mode' },
+      { command: '/model', desc: '设置模型', action: 'act:/model' },
+      { command: '/dir', desc: '切换工作目录', action: 'act:/dir' },
+    ],
+  },
+  {
+    key: 'info',
+    title: '🛠️ 工具',
+    items: [
+      { command: '/skills', desc: '列出可用技能', action: 'act:/skills' },
+    ],
+  },
+  {
+    key: 'system',
+    title: '📊 系统',
+    items: [
+      { command: '/status', desc: '查看当前状态', action: 'act:/status' },
+      { command: '/usage', desc: '查看使用统计', action: 'act:/usage' },
+    ],
+  },
+]
+
+const defaultHelpGroupKey = 'session'
+
 /** Telegram 消息限制常量 */
 const TG_LIMITS = {
   MAX_MESSAGE_LENGTH: 4096,
@@ -385,6 +440,65 @@ export class TelegramPlatform implements Platform {
           // 忽略
         }
       }
+    }
+  }
+
+  /** 发送帮助菜单 */
+  async sendHelpMenu(chatId: string, groupKey?: string): Promise<void> {
+    const normalizedKey = (groupKey || defaultHelpGroupKey).toLowerCase().trim()
+    const currentGroup = helpMenuGroups.find(g => g.key === normalizedKey) || helpMenuGroups[0]
+
+    // 构建帮助文本
+    const header = `🤖 *AI-IM Bridge 帮助中心*\n\n`
+    const groupTitle = `*【${currentGroup.title}】*\n\n`
+
+    // 构建命令列表
+    const commandList = currentGroup.items
+      .map(item => `▸ \`${item.command}\` — ${item.desc}`)
+      .join('\n')
+
+    const footer = `\n_💡 点击下方按钮切换分类或执行操作_`
+
+    const text = `${header}${groupTitle}${commandList}${footer}`
+
+    // 构建键盘
+    const keyboard = new InlineKeyboard()
+
+    // 第一行：当前分组指示 + 导航按钮（每组一个，最多4个）
+    const navButtons: { text: string; callback_data: string }[] = helpMenuGroups.map(group => ({
+      text: group.key === currentGroup.key ? `◉ ${group.title}` : `○ ${group.title}`,
+      callback_data: `help:${group.key}`,
+    }))
+
+    // 每行最多 2 个导航按钮
+    for (let i = 0; i < navButtons.length; i += 2) {
+      if (i + 1 < navButtons.length) {
+        keyboard.row(navButtons[i], navButtons[i + 1])
+      } else {
+        keyboard.row(navButtons[i])
+      }
+    }
+
+    // 第二行：快捷操作按钮（当前分组的前3个命令）
+    const quickActions = currentGroup.items.slice(0, 3)
+    if (quickActions.length > 0) {
+      for (const item of quickActions) {
+        keyboard.row({ text: `▶ ${item.command}`, callback_data: item.action })
+      }
+    }
+
+    // 第三行：返回主菜单按钮
+    keyboard.row({ text: '📋 主菜单', callback_data: 'act:/help' })
+
+    try {
+      await this.bot.api.sendMessage(chatId, text, {
+        parse_mode: 'Markdown',
+        reply_markup: keyboard,
+      })
+    } catch (error) {
+      logger.error('Error sending help menu', { chatId, error: String(error) })
+      // 降级：发送纯文本帮助
+      await this.send(chatId, `🤖 *AI-IM Bridge 帮助*\n\n${commandList}`, { parseMode: 'Markdown' })
     }
   }
 

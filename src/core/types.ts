@@ -67,6 +67,8 @@ export interface Platform {
   editMessage?(chatId: string, messageId: string, text: string, options?: SendOptions): Promise<void>
   sendStreaming?(chatId: string, options?: SendOptions): Promise<StreamingController>
   sendHelpCard?(chatId: string, groupKey?: string): Promise<void>
+  /** 发送交互式帮助菜单（Telegram 用 InlineKeyboard） */
+  sendHelpMenu?(chatId: string, groupKey?: string): Promise<void>
   /** 以平台原生卡片样式发送命令结果（飞书用卡片，其他平台可不实现） */
   sendCommandCard?(chatId: string, command: string, args?: string): Promise<boolean>
   react(chatId: string, messageId: string, emoji: string): Promise<string | void>
