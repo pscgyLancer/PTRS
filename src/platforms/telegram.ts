@@ -1,6 +1,6 @@
 // Telegram 平台实现
 
-import { Bot, Context, BotError, InlineKeyboard } from 'grammy'
+import { Bot, Context, BotError, InlineKeyboard, Keyboard } from 'grammy'
 import { HttpsProxyAgent } from 'https-proxy-agent'
 import type { Platform, PlatformMessage, MessageHandler, SendOptions, TelegramConfig, StreamingController, InlineKeyboardRow } from '../core/types.js'
 import { logger } from '../utils/logger.js'
@@ -58,6 +58,13 @@ const helpMenuGroups: HelpMenuGroup[] = [
 ]
 
 const defaultHelpGroupKey = 'session'
+
+/** 常驻底部菜单键盘 */
+const menuKeyboard = new Keyboard()
+  .text('/help').text('/new').text('/sessions').row()
+  .text('/mode').text('/model').text('/status')
+  .resized()
+  .persistent()
 
 /** Telegram 消息限制常量 */
 const TG_LIMITS = {
@@ -411,6 +418,23 @@ export class TelegramPlatform implements Platform {
       throw error
     }
 
+    // 注册 bot 命令菜单
+    try {
+      await this.bot.api.setMyCommands([
+        { command: 'help', description: '帮助中心' },
+        { command: 'new', description: '创建新会话' },
+        { command: 'sessions', description: '历史会话' },
+        { command: 'mode', description: '权限模式' },
+        { command: 'model', description: '设置模型' },
+        { command: 'status', description: '当前状态' },
+        { command: 'clear', description: '清除会话' },
+        { command: 'stop', description: '停止对话' },
+      ])
+      logger.info('Telegram bot commands registered')
+    } catch (error) {
+      logger.warn('Failed to register bot commands', { error: String(error) })
+    }
+
     // 启动 bot (long polling)
     this.bot.start({
       onStart: () => {
@@ -440,11 +464,12 @@ export class TelegramPlatform implements Platform {
   async send(chatId: string, text: string, options?: SendOptions): Promise<void> {
     const { chatId: realChatId, threadId } = this.parseChatId(chatId)
     try {
-      const keyboard = this.buildInlineKeyboard(options?.inlineKeyboard)
+      const inlineKb = this.buildInlineKeyboard(options?.inlineKeyboard)
+      const replyMarkup = inlineKb || menuKeyboard
       await this.bot.api.sendMessage(realChatId, text, {
         parse_mode: options?.parseMode === 'text' ? undefined : options?.parseMode,
         reply_to_message_id: options?.replyTo ? Number(options.replyTo) : undefined,
-        reply_markup: keyboard,
+        reply_markup: replyMarkup,
         message_thread_id: threadId,
       })
     } catch (error) {
@@ -452,10 +477,11 @@ export class TelegramPlatform implements Platform {
       // 如果 Markdown 解析失败，尝试发送纯文本
       if (options?.parseMode === 'Markdown') {
         try {
-          const keyboard = this.buildInlineKeyboard(options?.inlineKeyboard)
+          const inlineKb = this.buildInlineKeyboard(options?.inlineKeyboard)
+          const replyMarkup = inlineKb || menuKeyboard
           await this.bot.api.sendMessage(realChatId, text, {
             parse_mode: undefined,
-            reply_markup: keyboard,
+            reply_markup: replyMarkup,
             message_thread_id: threadId,
           })
         } catch {
