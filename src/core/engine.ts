@@ -3,7 +3,7 @@
 import { existsSync } from 'fs'
 import { isAbsolute, resolve } from 'path'
 import { homedir } from 'os'
-import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, StreamingController } from './types.js'
+import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, StreamingController, DirCardData, StatusCardData, SessionListCardData, SkillsCardData, UsageCardData } from './types.js'
 import { SessionManager } from './session.js'
 import { parseCommand, getHelpText } from './command.js'
 import { logger } from '../utils/logger.js'
@@ -31,6 +31,7 @@ export class Engine {
   private usageStats: Map<string, { requests: number; tokens: number; lastUsed: Date }>
   private activeChats: Set<string>
   private skills: SkillRegistry
+  private startTime: Date
 
   constructor(config: EngineConfig) {
     this.sessions = new SessionManager()
@@ -57,6 +58,7 @@ export class Engine {
 
     this.usageStats = new Map()
     this.activeChats = new Set()
+    this.startTime = new Date()
     logger.info('Engine initialized', {
       model: this.currentModel,
       mode: this.currentMode,
@@ -80,6 +82,95 @@ export class Engine {
     return this.appConfig.projects[0]?.name || 'default'
   }
 
+  /** 获取目录卡片数据（实现 CardDataProvider 接口） */
+  getDirCardData(_chatId: string): DirCardData {
+    const project = this.getCurrentProject()
+    const history = this.dirHistory.list(project)
+    return {
+      currentDir: this.currentWorkDir,
+      history,
+    }
+  }
+
+  /** 获取状态卡片数据（实现 CardDataProvider 接口） */
+  getStatusCardData(_chatId: string): StatusCardData {
+    const platformNames = Array.from(this.platforms.keys())
+    const sessionCount = this.sessions.size
+    const uptime = Math.floor((Date.now() - this.startTime.getTime()) / 1000)
+
+    return {
+      model: this.currentModel,
+      mode: this.currentMode,
+      workDir: this.currentWorkDir,
+      projectName: this.getCurrentProject(),
+      platformNames,
+      sessionCount,
+      uptime,
+    }
+  }
+
+  /** 获取会话列表卡片数据（实现 CardDataProvider 接口） */
+  async getSessionListCardData(chatId: string, page: number = 1): Promise<SessionListCardData> {
+    const agent = this.agents.get('claude')
+    const agentName = agent?.name || 'Claude'
+    const currentSessionId = this.sessions.get('feishu', chatId)?.agentSessionId || null
+
+    // 调用 agent.listSessions() 获取 Claude Code 历史会话
+    let allSessions: SessionListCardData['sessions'] = []
+    if (agent?.listSessions) {
+      const raw = await agent.listSessions()
+      allSessions = raw.map(s => ({
+        id: s.id,
+        summary: s.summary,
+        messageCount: s.messageCount,
+        modifiedAt: s.modifiedAt,
+        isActive: s.id === currentSessionId,
+      }))
+    }
+
+    const pageSize = 10
+    const total = allSessions.length
+    const totalPages = Math.max(1, Math.ceil(total / pageSize))
+    const safePage = Math.min(Math.max(1, page), totalPages)
+    const start = (safePage - 1) * pageSize
+    const sessions = allSessions.slice(start, start + pageSize)
+
+    return {
+      agentName,
+      total,
+      page: safePage,
+      totalPages,
+      sessions,
+    }
+  }
+
+  /** 获取技能卡片数据 */
+  async getSkillsCardData(_chatId: string): Promise<SkillsCardData> {
+    const skills = await this.skills.listAll()
+    const globalDir = resolve(homedir(), '.claude', 'skills')
+    const projectDir = resolve(this.currentWorkDir, '.claude', 'skills')
+
+    const builtinTools = ['Bash', 'Edit', 'Read', 'Glob', 'Grep', 'LS']
+    const projectSkills = skills
+      .filter(s => s.source.startsWith(projectDir))
+      .map(s => ({ name: s.name, description: s.description }))
+    const globalSkills = skills
+      .filter(s => s.source.startsWith(globalDir))
+      .map(s => ({ name: s.name, description: s.description }))
+
+    return { builtinTools, projectSkills, globalSkills, projectDir, globalDir }
+  }
+
+  /** 获取使用统计卡片数据 */
+  getUsageCardData(chatId: string): UsageCardData {
+    const chatKey = `feishu:${chatId}`
+    const stats = this.usageStats.get(chatKey)
+    if (!stats) {
+      return { requests: 0, lastUsed: null }
+    }
+    return { requests: stats.requests, lastUsed: stats.lastUsed }
+  }
+
   /** 处理平台消息 */
   async handleMessage(msg: PlatformMessage): Promise<void> {
     try {
@@ -101,6 +192,26 @@ export class Engine {
     if (platformConfig?.allowedUsers?.length && !platformConfig.allowedUsers.includes(msg.userId)) {
       logger.warn('Access denied', { platform: msg.platform, userId: msg.userId })
       await platform.send(msg.chatId, '无权限访问')
+      return
+    }
+
+    // 处理卡片内执行命令（不发送响应，由卡片回调返回结果）
+    if (msg.content.startsWith('[card-act]')) {
+      const command = msg.content.replace('[card-act]', '').trim()
+      logger.info('Card action command', { command })
+      const cmd = parseCommand(command)
+      if (cmd.isCommand) {
+        // 执行命令但不发送响应
+        await this.executeCardAction(msg.platform, msg.chatId, cmd.type!, cmd.args)
+      }
+      return
+    }
+
+    // 处理卡片导航命令（不发送响应）
+    if (msg.content.startsWith('[card-nav]')) {
+      const command = msg.content.replace('[card-nav]', '').trim()
+      logger.info('Card navigation command', { command })
+      // 导航命令由卡片回调直接处理，这里只是记录
       return
     }
 
@@ -396,15 +507,29 @@ export class Engine {
         break
 
       case 'sessions':
-        // 列出所有活跃会话
-        const allSessions = this.sessions.getAll()
-        if (allSessions.length === 0) {
-          await platform.send(chatId, '📋 当前没有活跃会话')
+        // 列出 Claude Code 历史会话
+        const agent2 = this.agents.get('claude')
+        if (agent2?.listSessions) {
+          const sessionList = await agent2.listSessions()
+          if (sessionList.length === 0) {
+            await platform.send(chatId, '📋 暂无历史会话')
+          } else {
+            const currentSid = this.sessions.get(platform.name, chatId)?.agentSessionId
+            const lines = sessionList.slice(0, 20).map((s, i) => {
+              const active = s.id === currentSid ? ' ✓' : ''
+              return `${i + 1}. ${s.summary}${active}\n   ${s.modifiedAt.toLocaleString()} | ${s.id.slice(0, 8)}...`
+            }).join('\n\n')
+            const keyboard = sessionList.slice(0, 20).map((s, i) => [{
+              text: `${s.id === currentSid ? '✓ ' : ''}${i + 1}. ${s.summary.slice(0, 20)}`,
+              callbackData: `/switch ${i + 1}`,
+            }])
+            await platform.send(chatId, `📋 Claude Code 历史会话 (${sessionList.length}):\n\n${lines}`, {
+              parseMode: 'Markdown',
+              inlineKeyboard: keyboard,
+            })
+          }
         } else {
-          const sessionList = allSessions.map((s, i) =>
-            `${i + 1}. ${s.platform}:${s.chatId}\n   项目: ${s.projectId}\n   会话ID: ${s.agentSessionId || '无'}\n   更新: ${s.updatedAt.toLocaleString()}`
-          ).join('\n\n')
-          await platform.send(chatId, `📋 活跃会话 (${allSessions.length}):\n\n${sessionList}`)
+          await platform.send(chatId, '📋 当前 Agent 不支持会话列表')
         }
         break
 
@@ -421,6 +546,26 @@ export class Engine {
 
       case 'dir':
         await this.handleDirCommand(platform, chatId, args)
+        break
+
+      case 'switch':
+        // 切换到指定历史会话
+        if (args) {
+          const agent3 = this.agents.get('claude')
+          if (agent3?.listSessions) {
+            const sessions = await agent3.listSessions()
+            const idx = parseInt(args, 10)
+            if (!isNaN(idx) && idx > 0 && idx <= sessions.length) {
+              const target = sessions[idx - 1]
+              this.sessions.setAgentSessionId(platform.name, chatId, target.id)
+              await platform.send(chatId, `✅ 已切换到会话: ${target.summary}\nID: ${target.id.slice(0, 8)}...`)
+            } else {
+              await platform.send(chatId, `❌ 无效的会话编号，请使用 /sessions 查看列表`)
+            }
+          }
+        } else {
+          await platform.send(chatId, '用法: /switch <编号>')
+        }
         break
 
       case 'skills':
@@ -542,7 +687,96 @@ export class Engine {
     }
   }
 
-  /** 更新使用统计 */
+  /** 执行卡片内命令（不发送响应） */
+  private async executeCardAction(platformName: string, chatId: string, type: string, args?: string): Promise<void> {
+    const chatKey = `${platformName}:${chatId}`
+
+    switch (type) {
+      case 'new':
+        this.sessions.clear(platformName, chatId)
+        logger.info('Card action: New session created', { chatId })
+        break
+
+      case 'clear':
+        this.sessions.clear(platformName, chatId)
+        logger.info('Card action: Session cleared', { chatId })
+        break
+
+      case 'stop':
+        if (this.activeChats.has(chatKey)) {
+          this.activeChats.delete(chatKey)
+          logger.info('Card action: Chat stopped', { chatId })
+        }
+        break
+
+      case 'mode':
+        if (args && ['default', 'acceptEdits', 'bypassPermissions', 'plan'].includes(args)) {
+          this.currentMode = args as PermissionMode
+          logger.info('Card action: Mode changed', { mode: args })
+        }
+        break
+
+      case 'model':
+        if (args) {
+          this.currentModel = args
+          logger.info('Card action: Model changed', { model: args })
+        }
+        break
+
+      case 'dir':
+        // 处理目录切换命令
+        if (args) {
+          const parts = args.split(' ')
+          const subCmd = parts[0]
+          const subArgs = parts.slice(1).join(' ')
+
+          if (subCmd === 'select' && subArgs) {
+            // act:/dir select N - 选择历史记录中的第 N 个目录
+            const index = parseInt(subArgs, 10)
+            if (!isNaN(index) && index > 0) {
+              const project = this.getCurrentProject()
+              const dir = this.dirHistory.get(project, index)
+              if (dir && existsSync(dir)) {
+                this.currentWorkDir = dir
+                this.dirHistory.add(project, dir)
+                logger.info('Card action: Directory changed', { dir })
+              }
+            }
+          } else if (subCmd === 'prev') {
+            // act:/dir prev - 切换到上一个目录
+            const project = this.getCurrentProject()
+            const prevDir = this.dirHistory.previous(project)
+            if (prevDir && existsSync(prevDir)) {
+              this.currentWorkDir = prevDir
+              logger.info('Card action: Directory changed to previous', { dir: prevDir })
+            }
+          } else if (subCmd === 'reset') {
+            // act:/dir reset - 重置到基础目录
+            this.currentWorkDir = this.baseWorkDir
+            const project = this.getCurrentProject()
+            this.dirHistory.add(project, this.baseWorkDir)
+            logger.info('Card action: Directory reset', { dir: this.baseWorkDir })
+          }
+        }
+        break
+
+      case 'switch':
+        // 切换到指定会话
+        if (args) {
+          const agent3 = this.agents.get('claude')
+          if (agent3?.listSessions) {
+            const sessions = await agent3.listSessions()
+            const idx = parseInt(args, 10)
+            if (!isNaN(idx) && idx > 0 && idx <= sessions.length) {
+              const target = sessions[idx - 1]
+              this.sessions.setAgentSessionId(platformName, chatId, target.id)
+              logger.info('Card action: Session switched', { sessionId: target.id })
+            }
+          }
+        }
+        break
+    }
+  }
   private updateUsageStats(chatKey: string, duration: number): void {
     const stats = this.usageStats.get(chatKey)
     if (stats) {
@@ -571,6 +805,8 @@ export class Engine {
   /** 获取可用技能列表 */
   private async getSkillsText(): Promise<string> {
     const skills = await this.skills.listAll()
+    const globalDir = resolve(homedir(), '.claude', 'skills')
+    const projectDir = resolve(this.currentWorkDir, '.claude', 'skills')
 
     let text = `🔧 *可用技能/工具*\n\n`
 
@@ -590,19 +826,19 @@ export class Engine {
     } else {
       text += `*自定义 Skills (${skills.length}个):*\n`
 
-      // 分组显示
-      const projectSkills = skills.filter(s => s.source !== 'skills')
-      const globalSkills = skills.filter(s => s.source === 'skills')
+      // 按来源分组
+      const projectSkills = skills.filter(s => s.source.startsWith(projectDir))
+      const globalSkills = skills.filter(s => s.source.startsWith(globalDir))
 
       if (projectSkills.length > 0) {
-        text += `\n📁 项目级:\n`
+        text += `\n📁 项目级 (${projectDir}):\n`
         for (const s of projectSkills) {
           text += `  /${s.name} — ${s.description}\n`
         }
       }
 
       if (globalSkills.length > 0) {
-        text += `\n🌐 全局:\n`
+        text += `\n🌐 全局 (${globalDir}):\n`
         for (const s of globalSkills) {
           text += `  /${s.name} — ${s.description}\n`
         }

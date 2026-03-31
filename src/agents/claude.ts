@@ -1,7 +1,7 @@
 // Claude Agent 实现
 
-import { query } from '@anthropic-ai/claude-agent-sdk'
-import type { Agent, AgentEvent, AgentConfig } from '../core/types.js'
+import { query, listSessions as sdkListSessions } from '@anthropic-ai/claude-agent-sdk'
+import type { Agent, AgentEvent, AgentConfig, AgentSessionInfo } from '../core/types.js'
 import { logger } from '../utils/logger.js'
 
 /** Claude Agent 配置 */
@@ -140,5 +140,24 @@ export class ClaudeAgent implements Agent {
   /** 设置权限模式 */
   setPermissionMode(mode: AgentConfig['permissionMode']): void {
     this.config.permissionMode = mode
+  }
+
+  /** 列出 Claude Code 历史会话 */
+  async listSessions(): Promise<AgentSessionInfo[]> {
+    try {
+      const sessions = await sdkListSessions({
+        dir: this.config.cwd,
+        limit: 100,
+      })
+      return sessions.map(s => ({
+        id: s.sessionId,
+        summary: s.summary || s.firstPrompt || '(无标题)',
+        messageCount: 0, // SDK 不提供消息数
+        modifiedAt: new Date(s.lastModified),
+      }))
+    } catch (error) {
+      logger.error('Failed to list sessions', { error: String(error) })
+      return []
+    }
   }
 }

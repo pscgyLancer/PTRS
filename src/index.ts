@@ -55,6 +55,19 @@ async function main() {
   // 创建引擎
   const engine = new Engine({ appConfig: config, agents, platforms })
 
+  // 为支持卡片的平台设置数据提供者
+  for (const [, platform] of platforms) {
+    if (platform.setCardDataProvider) {
+      platform.setCardDataProvider({
+        getDirCardData: (chatId) => engine.getDirCardData(chatId),
+        getStatusCardData: (chatId) => engine.getStatusCardData(chatId),
+        getSessionListCardData: (chatId, page) => engine.getSessionListCardData(chatId, page),
+        getSkillsCardData: (chatId) => engine.getSkillsCardData(chatId),
+        getUsageCardData: (chatId) => engine.getUsageCardData(chatId),
+      })
+    }
+  }
+
   // 启动所有平台
   const startPromises: Promise<void>[] = []
   for (const [name, platform] of platforms) {

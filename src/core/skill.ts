@@ -117,7 +117,7 @@ function parseSkillMD(name: string, raw: string, source: string): Skill | null {
     displayName: frontmatter.name || name,
     description,
     prompt: body,
-    source: basename(source),
+    source, // 保留完整路径，由调用方决定如何展示
   }
 }
 

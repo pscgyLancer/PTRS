@@ -34,6 +34,7 @@ export interface Agent {
     onEvent: (event: AgentEvent) => void
   ): Promise<{ sessionId: string; result: string }>
   clearSession?(sessionId: string): void
+  listSessions?(ctx?: unknown): Promise<AgentSessionInfo[]>
 }
 
 /** Platform 消息 */
@@ -65,6 +66,8 @@ export interface Platform {
   unreact?(chatId: string, messageId: string, reactionId?: string): Promise<void>
   indicateTyping?(chatId: string): Promise<void>
   stop?(): Promise<void>
+  /** 设置卡片数据提供者（由 Engine 调用） */
+  setCardDataProvider?(provider: CardDataProvider): void
 }
 
 /** 消息处理器 */
@@ -135,6 +138,70 @@ export interface Session {
   updatedAt: Date
 }
 
+/** Agent 会话信息 */
+export interface AgentSessionInfo {
+  id: string
+  summary: string
+  messageCount: number
+  modifiedAt: Date
+}
+
+/** 目录卡片数据 */
+export interface DirCardData {
+  currentDir: string
+  history: string[]
+}
+
+/** 状态卡片数据 */
+export interface StatusCardData {
+  model: string
+  mode: string
+  workDir: string
+  projectName: string
+  platformNames: string[]
+  sessionCount: number
+  uptime: number // 运行时间（秒）
+}
+
+/** 会话列表卡片数据 */
+export interface SessionListCardData {
+  agentName: string
+  total: number
+  page: number
+  totalPages: number
+  sessions: Array<{
+    id: string
+    summary: string
+    messageCount: number
+    modifiedAt: Date
+    isActive: boolean
+  }>
+}
+
+/** 技能卡片数据 */
+export interface SkillsCardData {
+  builtinTools: string[]
+  projectSkills: { name: string; description: string }[]
+  globalSkills: { name: string; description: string }[]
+  projectDir: string
+  globalDir: string
+}
+
+/** 使用统计卡片数据 */
+export interface UsageCardData {
+  requests: number
+  lastUsed: Date | null
+}
+
+/** 卡片数据提供者（由 Engine 实现，Platform 调用） */
+export interface CardDataProvider {
+  getDirCardData(chatId: string): DirCardData
+  getStatusCardData(chatId: string): StatusCardData
+  getSessionListCardData(chatId: string, page?: number): Promise<SessionListCardData>
+  getSkillsCardData(chatId: string): Promise<SkillsCardData>
+  getUsageCardData(chatId: string): UsageCardData
+}
+
 /** 命令类型 */
 export type CommandType =
   | 'clear'
@@ -148,6 +215,7 @@ export type CommandType =
   | 'dir'
   | 'skills'
   | 'usage'
+  | 'switch'
 
 /** 命令解析结果 */
 export interface ParsedCommand {

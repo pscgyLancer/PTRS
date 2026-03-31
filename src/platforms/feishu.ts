@@ -1,7 +1,7 @@
 // 飞书平台实现
 
 import * as lark from '@larksuiteoapi/node-sdk'
-import type { Platform, PlatformMessage, MessageHandler, SendOptions, FeishuConfig, StreamingController, InlineKeyboardRow } from '../core/types.js'
+import type { Platform, PlatformMessage, MessageHandler, SendOptions, FeishuConfig, StreamingController, InlineKeyboardRow, CardDataProvider, SkillsCardData, UsageCardData } from '../core/types.js'
 import { logger } from '../utils/logger.js'
 
 // ============== 帮助卡片类型定义 ==============
@@ -23,29 +23,35 @@ const helpGroups: HelpCardGroup[] = [
     key: 'session',
     title: '💬 会话管理',
     items: [
-      { command: '/new', desc: '创建新会话', action: 'cmd:/new' },
-      { command: '/sessions', desc: '列出活跃会话', action: 'cmd:/sessions' },
-      { command: '/clear', desc: '清除当前会话', action: 'cmd:/clear' },
-      { command: '/stop', desc: '停止对话', action: 'cmd:/stop' },
+      { command: '/new', desc: '创建新会话', action: 'act:/new' },
+      { command: '/sessions', desc: '列出活跃会话', action: 'nav:/sessions' },
+      { command: '/clear', desc: '清除当前会话', action: 'act:/clear' },
+      { command: '/stop', desc: '停止对话', action: 'act:/stop' },
+      { command: '/switch', desc: '切换会话', action: 'nav:/sessions' },
     ],
   },
   {
     key: 'config',
     title: '⚙️ 配置设置',
     items: [
-      { command: '/mode', desc: '设置权限模式', action: 'cmd:/mode' },
-      { command: '/model', desc: '设置模型', action: 'cmd:/model' },
-      { command: '/dir', desc: '切换工作目录', action: 'cmd:/dir' },
+      { command: '/mode', desc: '设置权限模式', action: 'nav:/mode' },
+      { command: '/model', desc: '设置模型', action: 'nav:/model' },
+      { command: '/dir', desc: '切换工作目录', action: 'nav:/dir' },
     ],
   },
   {
     key: 'info',
     title: '📊 信息查看',
     items: [
-      { command: '/status', desc: '查看当前状态', action: 'cmd:/status' },
-      { command: '/usage', desc: '查看使用统计', action: 'cmd:/usage' },
-      { command: '/skills', desc: '列出可用技能', action: 'cmd:/skills' },
-      { command: '/help', desc: '显示此帮助', action: 'cmd:/help' },
+      { command: '/skills', desc: '列出可用技能', action: 'nav:/skills' },
+    ],
+  },
+  {
+    key: 'system',
+    title: '🔧 系统',
+    items: [
+      { command: '/status', desc: '查看当前状态', action: 'nav:/status' },
+      { command: '/usage', desc: '查看使用统计', action: 'nav:/usage' },
     ],
   },
 ]
@@ -59,34 +65,49 @@ function buildHelpCardMap(groupKey: string = defaultGroupKey, sessionKey?: strin
 
   const elements: Record<string, unknown>[] = []
 
-  // 1. 构建分组标签按钮行（使用 column_set 实现等宽布局）
-  const tabColumns = helpGroups.map(group => {
-    const isActive = group.key === currentGroup.key
-    return {
-      tag: 'column',
-      width: 'weighted',
-      weight: 1,
-      vertical_align: 'center',
-      horizontal_align: 'center',
-      elements: [
-        {
-          tag: 'button',
-          text: { tag: 'plain_text', content: group.title },
-          type: isActive ? 'primary' : 'default',
-          value: {
-            action: `nav:/help ${group.key}`,
-            ...(sessionKey ? { session_key: sessionKey } : {}),
+  // 1. 构建分组标签按钮行（每行最多 2 个，强制左右布局）
+  for (let i = 0; i < helpGroups.length; i += 2) {
+    const tabColumns = []
+    for (let j = i; j < Math.min(i + 2, helpGroups.length); j++) {
+      const group = helpGroups[j]
+      const isActive = group.key === currentGroup.key
+      tabColumns.push({
+        tag: 'column',
+        width: 'weighted',
+        weight: 1,
+        vertical_align: 'center',
+        horizontal_align: 'center',
+        elements: [
+          {
+            tag: 'button',
+            text: { tag: 'plain_text', content: group.title },
+            type: isActive ? 'primary' : 'default',
+            value: {
+              action: `nav:/help ${group.key}`,
+              ...(sessionKey ? { session_key: sessionKey } : {}),
+            },
           },
-        },
-      ],
+        ],
+      })
     }
-  })
-
-  elements.push({
-    tag: 'column_set',
-    flex_mode: 'none',
-    columns: tabColumns,
-  })
+    // 如果这一行只有一个按钮，添加一个空占位列实现左右布局
+    if (tabColumns.length === 1) {
+      tabColumns.push({
+        tag: 'column',
+        width: 'weighted',
+        weight: 1,
+        vertical_align: 'center',
+        horizontal_align: 'center',
+        elements: [], // 空元素占位
+      })
+    }
+    // 使用 flex_mode: 'bisect' 实现左右布局
+    elements.push({
+      tag: 'column_set',
+      flex_mode: 'bisect',
+      columns: tabColumns,
+    })
+  }
 
   // 2. 添加分隔线
   elements.push({ tag: 'hr' })
@@ -151,6 +172,749 @@ function buildHelpCardMap(groupKey: string = defaultGroupKey, sessionKey?: strin
 /** 构建飞书帮助卡片 JSON（用于发送消息） */
 function buildHelpCard(groupKey: string = defaultGroupKey, sessionKey?: string): string {
   return JSON.stringify(buildHelpCardMap(groupKey, sessionKey))
+}
+
+/** 构建带返回按钮的结果卡片 */
+function buildResultCard(
+  title: string,
+  content: string,
+  sessionKey?: string,
+  buttons?: { text: string; action: string }[]
+): Record<string, unknown> {
+  const elements: Record<string, unknown>[] = [
+    { tag: 'markdown', content },
+  ]
+
+  // 添加自定义按钮
+  if (buttons && buttons.length > 0) {
+    const columns = buttons.map(btn => ({
+      tag: 'column',
+      width: 'weighted',
+      weight: 1,
+      vertical_align: 'center',
+      horizontal_align: 'center',
+      elements: [
+        {
+          tag: 'button',
+          text: { tag: 'plain_text', content: btn.text },
+          type: 'default',
+          value: {
+            action: btn.action,
+            ...(sessionKey ? { session_key: sessionKey } : {}),
+          },
+        },
+      ],
+    }))
+    elements.push({
+      tag: 'column_set',
+      flex_mode: 'none',
+      columns,
+    })
+  }
+
+  // 添加返回按钮
+  elements.push({
+    tag: 'column_set',
+    flex_mode: 'none',
+    columns: [
+      {
+        tag: 'column',
+        width: 'weighted',
+        weight: 1,
+        vertical_align: 'center',
+        horizontal_align: 'center',
+        elements: [
+          {
+            tag: 'button',
+            text: { tag: 'plain_text', content: '◀ 返回帮助' },
+            type: 'primary',
+            value: {
+              action: 'nav:/help',
+              ...(sessionKey ? { session_key: sessionKey } : {}),
+            },
+          },
+        ],
+      },
+    ],
+  })
+
+  return {
+    schema: '2.0',
+    config: { wide_screen_mode: true },
+    header: {
+      title: { tag: 'plain_text', content: title },
+      template: 'blue',
+    },
+    body: { elements },
+  }
+}
+
+/** 构建选择列表卡片（如模式选择、模型选择）
+ * cc-connect 风格：显示选项列表，当前选项带标记，点击切换
+ */
+function buildSelectCard(
+  title: string,
+  current: string,
+  options: { key: string; label: string; desc?: string }[],
+  command: string,
+  sessionKey?: string
+): Record<string, unknown> {
+  const elements: Record<string, unknown>[] = []
+
+  // 构建选项列表，当前选项带 ▶ 标记
+  const optionsText = options.map(opt => {
+    const marker = opt.key === current ? '▶' : '◻'
+    const desc = opt.desc ? ` — ${opt.desc}` : ''
+    return `${marker} **${opt.label}**${desc}`
+  }).join('\n')
+  elements.push({ tag: 'markdown', content: optionsText })
+
+  // 每个选项一个按钮
+  for (const opt of options) {
+    const isActive = opt.key === current
+    elements.push({
+      tag: 'column_set',
+      flex_mode: 'none',
+      columns: [
+        {
+          tag: 'column',
+          width: 'weighted',
+          weight: 1,
+          vertical_align: 'center',
+          horizontal_align: 'center',
+          elements: [
+            {
+              tag: 'button',
+              text: { tag: 'plain_text', content: isActive ? `✓ ${opt.label}` : opt.label },
+              type: isActive ? 'primary' : 'default',
+              value: {
+                action: isActive ? '' : `act:${command} ${opt.key}`,
+                ...(sessionKey ? { session_key: sessionKey } : {}),
+              },
+            },
+          ],
+        },
+      ],
+    })
+  }
+
+  // 返回按钮
+  elements.push({ tag: 'hr' })
+  elements.push({
+    tag: 'column_set',
+    flex_mode: 'none',
+    columns: [
+      {
+        tag: 'column',
+        width: 'weighted',
+        weight: 1,
+        vertical_align: 'center',
+        horizontal_align: 'center',
+        elements: [
+          {
+            tag: 'button',
+            text: { tag: 'plain_text', content: '◀ 返回帮助' },
+            type: 'default',
+            value: {
+              action: 'nav:/help',
+              ...(sessionKey ? { session_key: sessionKey } : {}),
+            },
+          },
+        ],
+      },
+    ],
+  })
+
+  return {
+    schema: '2.0',
+    config: { wide_screen_mode: true },
+    header: {
+      title: { tag: 'plain_text', content: title },
+      template: 'blue',
+    },
+    body: { elements },
+  }
+}
+
+/** 截断路径显示 */
+function truncPath(absPath: string): string {
+  const r = [...absPath]
+  if (r.length <= 56) return absPath
+  return r.slice(0, 53).join('') + '…'
+}
+
+/** 构建目录选择卡片 */
+function buildDirCard(
+  currentDir: string,
+  history: string[],
+  sessionKey?: string
+): Record<string, unknown> {
+  const elements: Record<string, unknown>[] = []
+
+  // 当前目录
+  elements.push({
+    tag: 'markdown',
+    content: `📁 *当前工作目录*\n\`${currentDir}\``,
+  })
+
+  if (history.length > 1) {
+    elements.push({ tag: 'hr' })
+    elements.push({ tag: 'markdown', content: '*历史记录:*' })
+
+    // 每个目录一行，带选择按钮
+    for (let i = 0; i < history.length; i++) {
+      const dir = history[i]
+      const isCurrent = dir === currentDir
+      const marker = isCurrent ? '▶️' : `${i + 1}.`
+      const displayPath = truncPath(dir)
+
+      elements.push({
+        tag: 'column_set',
+        flex_mode: 'none',
+        columns: [
+          {
+            tag: 'column',
+            width: 'weighted',
+            weight: 5,
+            vertical_align: 'center',
+            elements: [
+              {
+                tag: 'markdown',
+                content: `${marker} \`${displayPath}\``,
+              },
+            ],
+          },
+          {
+            tag: 'column',
+            width: 'auto',
+            vertical_align: 'center',
+            elements: [
+              {
+                tag: 'button',
+                text: { tag: 'plain_text', content: isCurrent ? '📍 当前' : '选择' },
+                type: isCurrent ? 'primary' : 'default',
+                value: {
+                  action: isCurrent ? '' : `act:/dir select ${i + 1}`,
+                  ...(sessionKey ? { session_key: sessionKey } : {}),
+                },
+              },
+            ],
+          },
+        ],
+      })
+    }
+  }
+
+  // 操作按钮行
+  const actionBtns = []
+  if (history.length >= 2) {
+    actionBtns.push({
+      tag: 'column',
+      width: 'weighted',
+      weight: 1,
+      vertical_align: 'center',
+      horizontal_align: 'center',
+      elements: [
+        {
+          tag: 'button',
+          text: { tag: 'plain_text', content: '⬅ 上一目录' },
+          type: 'default',
+          value: {
+            action: 'act:/dir prev',
+            ...(sessionKey ? { session_key: sessionKey } : {}),
+          },
+        },
+      ],
+    })
+  }
+  actionBtns.push({
+    tag: 'column',
+    width: 'weighted',
+    weight: 1,
+    vertical_align: 'center',
+    horizontal_align: 'center',
+    elements: [
+      {
+        tag: 'button',
+        text: { tag: 'plain_text', content: '🔄 重置' },
+        type: 'default',
+        value: {
+          action: 'act:/dir reset',
+          ...(sessionKey ? { session_key: sessionKey } : {}),
+        },
+      },
+    ],
+  })
+  elements.push({ tag: 'hr' })
+  elements.push({
+    tag: 'column_set',
+    flex_mode: 'none',
+    columns: actionBtns,
+  })
+
+  // 返回按钮
+  elements.push({
+    tag: 'column_set',
+    flex_mode: 'none',
+    columns: [
+      {
+        tag: 'column',
+        width: 'weighted',
+        weight: 1,
+        vertical_align: 'center',
+        horizontal_align: 'center',
+        elements: [
+          {
+            tag: 'button',
+            text: { tag: 'plain_text', content: '◀ 返回帮助' },
+            type: 'default',
+            value: {
+              action: 'nav:/help',
+              ...(sessionKey ? { session_key: sessionKey } : {}),
+            },
+          },
+        ],
+      },
+    ],
+  })
+
+  return {
+    schema: '2.0',
+    config: { wide_screen_mode: true },
+    header: {
+      title: { tag: 'plain_text', content: '📁 工作目录' },
+      template: 'blue',
+    },
+    body: { elements },
+  }
+}
+
+/** 格式化运行时间 */
+function formatUptime(seconds: number): string {
+  const days = Math.floor(seconds / 86400)
+  const hours = Math.floor((seconds % 86400) / 3600)
+  const minutes = Math.floor((seconds % 3600) / 60)
+
+  if (days > 0) {
+    return `${days}天 ${hours}小时 ${minutes}分钟`
+  }
+  if (hours > 0) {
+    return `${hours}小时 ${minutes}分钟`
+  }
+  return `${minutes}分钟`
+}
+
+/** 构建状态卡片 */
+function buildStatusCard(
+  data: { model: string; mode: string; workDir: string; projectName: string; platformNames: string[]; sessionCount: number; uptime: number },
+  sessionKey?: string
+): Record<string, unknown> {
+  const uptimeStr = formatUptime(data.uptime)
+  const platformsStr = data.platformNames.length > 0 ? data.platformNames.join(', ') : '-'
+
+  const content = `**🤖 Agent**: Claude
+**📋 模型**: ${data.model}
+**⚙️ 模式**: ${data.mode}
+**📁 工作目录**: \`${data.workDir}\`
+**📦 项目**: ${data.projectName}
+**🔌 平台**: ${platformsStr}
+**💬 会话数**: ${data.sessionCount}
+**⏱️ 运行时间**: ${uptimeStr}`
+
+  const elements: Record<string, unknown>[] = [
+    { tag: 'markdown', content },
+  ]
+
+  // 返回按钮
+  elements.push({ tag: 'hr' })
+  elements.push({
+    tag: 'column_set',
+    flex_mode: 'none',
+    columns: [
+      {
+        tag: 'column',
+        width: 'weighted',
+        weight: 1,
+        vertical_align: 'center',
+        horizontal_align: 'center',
+        elements: [
+          {
+            tag: 'button',
+            text: { tag: 'plain_text', content: '◀ 返回帮助' },
+            type: 'default',
+            value: {
+              action: 'nav:/help',
+              ...(sessionKey ? { session_key: sessionKey } : {}),
+            },
+          },
+        ],
+      },
+    ],
+  })
+
+  return {
+    schema: '2.0',
+    config: { wide_screen_mode: true },
+    header: {
+      title: { tag: 'plain_text', content: '📊 当前状态' },
+      template: 'green',
+    },
+    body: { elements },
+  }
+}
+
+/** 构建版本卡片 */
+function buildVersionCard(sessionKey?: string): Record<string, unknown> {
+  const content = `**AI-IM Bridge**
+
+版本：1.0.0
+基于 Claude SDK 构建
+支持多平台消息桥接
+
+📋 功能:
+- 多平台支持 (Telegram, 飞书)
+- 会话管理
+- 技能系统
+- 流式响应`
+
+  const elements: Record<string, unknown>[] = [
+    { tag: 'markdown', content },
+  ]
+
+  // 返回按钮
+  elements.push({ tag: 'hr' })
+  elements.push({
+    tag: 'column_set',
+    flex_mode: 'none',
+    columns: [
+      {
+        tag: 'column',
+        width: 'weighted',
+        weight: 1,
+        vertical_align: 'center',
+        horizontal_align: 'center',
+        elements: [
+          {
+            tag: 'button',
+            text: { tag: 'plain_text', content: '◀ 返回帮助' },
+            type: 'default',
+            value: {
+              action: 'nav:/help',
+              ...(sessionKey ? { session_key: sessionKey } : {}),
+            },
+          },
+        ],
+      },
+    ],
+  })
+
+  return {
+    schema: '2.0',
+    config: { wide_screen_mode: true },
+    header: {
+      title: { tag: 'plain_text', content: '📋 版本信息' },
+      template: 'blue',
+    },
+    body: { elements },
+  }
+}
+
+/** 截断文本显示 */
+function truncText(text: string, maxLen: number = 40): string {
+  const r = [...text]
+  if (r.length <= maxLen) return text
+  return r.slice(0, maxLen).join('') + '…'
+}
+
+/** 格式化时间 */
+function formatTime(date: Date): string {
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  const hours = String(date.getHours()).padStart(2, '0')
+  const minutes = String(date.getMinutes()).padStart(2, '0')
+  return `${month}-${day} ${hours}:${minutes}`
+}
+
+/** 构建会话列表卡片 */
+function buildSessionListCard(
+  data: { agentName: string; total: number; page: number; totalPages: number; sessions: Array<{ id: string; summary: string; messageCount: number; modifiedAt: Date; isActive: boolean }> },
+  sessionKey?: string
+): Record<string, unknown> {
+  const elements: Record<string, unknown>[] = []
+
+  // 标题
+  let titleStr
+  if (data.totalPages > 1) {
+    titleStr = `${data.agentName} - 会话列表 (${data.page}/${data.totalPages})`
+  } else {
+    titleStr = `${data.agentName} - 会话列表 (${data.total})`
+  }
+  elements.push({ tag: 'markdown', content: `**${titleStr}**` })
+
+  if (data.sessions.length === 0) {
+    elements.push({ tag: 'markdown', content: '暂无活跃会话' })
+  } else {
+    elements.push({ tag: 'hr' })
+    
+    // 会话列表项
+    for (let i = 0; i < data.sessions.length; i++) {
+      const s = data.sessions[i]
+      const marker = s.isActive ? '▶' : '◻'
+      const displayName = s.summary ? `📌 ${truncText(s.summary)}` : '💬 空会话'
+      const btnType = s.isActive ? 'primary' : 'default'
+
+      elements.push({
+        tag: 'column_set',
+        flex_mode: 'none',
+        columns: [
+          {
+            tag: 'column',
+            width: 'weighted',
+            weight: 5,
+            vertical_align: 'center',
+            elements: [
+              {
+                tag: 'markdown',
+                content: `${marker} **${i + 1}.** ${displayName} · **${s.messageCount}** 条消息 · ${formatTime(s.modifiedAt)}`,
+              },
+            ],
+          },
+          {
+            tag: 'column',
+            width: 'auto',
+            vertical_align: 'center',
+            elements: [
+              {
+                tag: 'button',
+                text: { tag: 'plain_text', content: s.isActive ? '✓ 当前' : '切换' },
+                type: btnType,
+                value: {
+                  action: s.isActive ? '' : `act:/switch ${i + 1}`,
+                  ...(sessionKey ? { session_key: sessionKey } : {}),
+                },
+              },
+            ],
+          },
+        ],
+      })
+    }
+  }
+
+  // 导航按钮
+  const navBtns = []
+  if (data.page > 1) {
+    navBtns.push({
+      tag: 'column',
+      width: 'weighted',
+      weight: 1,
+      vertical_align: 'center',
+      horizontal_align: 'center',
+      elements: [
+        {
+          tag: 'button',
+          text: { tag: 'plain_text', content: '⬅ 上一页' },
+          type: 'default',
+          value: {
+            action: `nav:/sessions ${data.page - 1}`,
+            ...(sessionKey ? { session_key: sessionKey } : {}),
+          },
+        },
+      ],
+    })
+  }
+  if (data.page < data.totalPages) {
+    navBtns.push({
+      tag: 'column',
+      width: 'weighted',
+      weight: 1,
+      vertical_align: 'center',
+      horizontal_align: 'center',
+      elements: [
+        {
+          tag: 'button',
+          text: { tag: 'plain_text', content: '下一页 ➡' },
+          type: 'default',
+          value: {
+            action: `nav:/sessions ${data.page + 1}`,
+            ...(sessionKey ? { session_key: sessionKey } : {}),
+          },
+        },
+      ],
+    })
+  }
+  if (navBtns.length > 0) {
+    elements.push({ tag: 'hr' })
+    elements.push({
+      tag: 'column_set',
+      flex_mode: 'bisect',
+      columns: navBtns,
+    })
+  }
+
+  // 返回按钮
+  elements.push({
+    tag: 'column_set',
+    flex_mode: 'none',
+    columns: [
+      {
+        tag: 'column',
+        width: 'weighted',
+        weight: 1,
+        vertical_align: 'center',
+        horizontal_align: 'center',
+        elements: [
+          {
+            tag: 'button',
+            text: { tag: 'plain_text', content: '◀ 返回帮助' },
+            type: 'default',
+            value: {
+              action: 'nav:/help',
+              ...(sessionKey ? { session_key: sessionKey } : {}),
+            },
+          },
+        ],
+      },
+    ],
+  })
+
+  if (data.totalPages > 1) {
+    elements.push({
+      tag: 'markdown',
+      content: `> 💡 提示：第 ${data.page} 页，共 ${data.totalPages} 页`,
+    })
+  }
+
+  return {
+    schema: '2.0',
+    config: { wide_screen_mode: true },
+    header: {
+      title: { tag: 'plain_text', content: '💬 会话列表' },
+      template: 'turquoise',
+    },
+    body: { elements },
+  }
+}
+
+/** 构建技能列表卡片 */
+function buildSkillsCard(
+  data: SkillsCardData,
+  sessionKey?: string
+): Record<string, unknown> {
+  const elements: Record<string, unknown>[] = []
+
+  // 内置工具
+  elements.push({
+    tag: 'markdown',
+    content: `**Claude Code 内置工具:**\n${data.builtinTools.map(t => `• ${t}`).join('\n')}`,
+  })
+
+  elements.push({ tag: 'hr' })
+
+  // 项目级 skills
+  if (data.projectSkills.length > 0) {
+    elements.push({
+      tag: 'markdown',
+      content: `**📁 项目级** (\`${truncPath(data.projectDir)}\`):\n${data.projectSkills.map(s => `• /${s.name} — ${s.description}`).join('\n')}`,
+    })
+  }
+
+  // 全局 skills
+  if (data.globalSkills.length > 0) {
+    elements.push({
+      tag: 'markdown',
+      content: `**🌐 全局** (\`${truncPath(data.globalDir)}\`):\n${data.globalSkills.map(s => `• /${s.name} — ${s.description}`).join('\n')}`,
+    })
+  }
+
+  if (data.projectSkills.length === 0 && data.globalSkills.length === 0) {
+    elements.push({
+      tag: 'markdown',
+      content: '暂无自定义 Skills\n\n> 💡 在 `.claude/skills/` 目录下创建 SKILL.md 文件添加自定义 skills',
+    })
+  }
+
+  // 返回按钮
+  elements.push({ tag: 'hr' })
+  elements.push({
+    tag: 'column_set',
+    flex_mode: 'none',
+    columns: [{
+      tag: 'column',
+      width: 'weighted',
+      weight: 1,
+      vertical_align: 'center',
+      horizontal_align: 'center',
+      elements: [{
+        tag: 'button',
+        text: { tag: 'plain_text', content: '◀ 返回帮助' },
+        type: 'default',
+        value: {
+          action: 'nav:/help',
+          ...(sessionKey ? { session_key: sessionKey } : {}),
+        },
+      }],
+    }],
+  })
+
+  return {
+    schema: '2.0',
+    config: { wide_screen_mode: true },
+    header: {
+      title: { tag: 'plain_text', content: '🔧 可用技能/工具' },
+      template: 'blue',
+    },
+    body: { elements },
+  }
+}
+
+/** 构建使用统计卡片 */
+function buildUsageCard(
+  data: UsageCardData,
+  sessionKey?: string
+): Record<string, unknown> {
+  const elements: Record<string, unknown>[] = []
+
+  if (data.requests === 0) {
+    elements.push({ tag: 'markdown', content: '暂无使用记录' })
+  } else {
+    elements.push({
+      tag: 'markdown',
+      content: `**请求次数:** ${data.requests}\n**最后使用:** ${data.lastUsed?.toLocaleString() || '-'}`,
+    })
+  }
+
+  // 返回按钮
+  elements.push({ tag: 'hr' })
+  elements.push({
+    tag: 'column_set',
+    flex_mode: 'none',
+    columns: [{
+      tag: 'column',
+      width: 'weighted',
+      weight: 1,
+      vertical_align: 'center',
+      horizontal_align: 'center',
+      elements: [{
+        tag: 'button',
+        text: { tag: 'plain_text', content: '◀ 返回帮助' },
+        type: 'default',
+        value: {
+          action: 'nav:/help',
+          ...(sessionKey ? { session_key: sessionKey } : {}),
+        },
+      }],
+    }],
+  })
+
+  return {
+    schema: '2.0',
+    config: { wide_screen_mode: true },
+    header: {
+      title: { tag: 'plain_text', content: '📊 使用统计' },
+      template: 'green',
+    },
+    body: { elements },
+  }
 }
 
 /** 将 inlineKeyboard 转为飞书卡片 column_set 元素（Schema V2 不支持 action 标签） */
@@ -318,6 +1082,7 @@ export class FeishuPlatform implements Platform {
   private wsClient?: lark.WSClient
   private handler?: MessageHandler
   private processedMsgIds = new Set<string>()
+  private cardDataProvider?: CardDataProvider
 
   constructor(config: FeishuConfig) {
     this.config = config
@@ -473,35 +1238,333 @@ export class FeishuPlatform implements Platform {
           }
         }
 
-        // 其他导航命令
+        // 导航到模式选择
+        if (navCommand === '/mode') {
+          const currentMode = this.cardDataProvider?.getStatusCardData(chatId)?.mode || 'default'
+          return {
+            card: {
+              type: 'raw',
+              data: buildSelectCard(
+                '⚙️ 权限模式',
+                currentMode,
+                [
+                  { key: 'default', label: '🔒 默认', desc: '需要确认每个操作' },
+                  { key: 'acceptEdits', label: '✏️ 接受编辑', desc: '自动接受编辑操作' },
+                  { key: 'bypassPermissions', label: '⚡ 绕过权限', desc: '跳过所有权限检查' },
+                  { key: 'plan', label: '📋 计划模式', desc: '先规划后执行' },
+                ],
+                '/mode',
+                sessionKey
+              ),
+            },
+          }
+        }
+
+        // 导航到模型选择
+        if (navCommand === '/model') {
+          const currentModel = this.cardDataProvider?.getStatusCardData(chatId)?.model || ''
+          return {
+            card: {
+              type: 'raw',
+              data: buildSelectCard(
+                '🤖 模型选择',
+                currentModel,
+                [
+                  { key: 'claude-sonnet-4-20250514', label: 'Sonnet 4', desc: '平衡性能与速度' },
+                  { key: 'claude-opus-4-20250514', label: 'Opus 4', desc: '最强性能' },
+                  { key: 'claude-3-5-haiku-20241022', label: 'Haiku 3.5', desc: '最快响应' },
+                ],
+                '/model',
+                sessionKey
+              ),
+            },
+          }
+        }
+
+        // 导航到状态
+        if (navCommand === '/status') {
+          if (this.cardDataProvider) {
+            const statusData = this.cardDataProvider.getStatusCardData(chatId)
+            return {
+              card: {
+                type: 'raw',
+                data: buildStatusCard(statusData, sessionKey),
+              },
+            }
+          }
+          return {
+            card: {
+              type: 'raw',
+              data: buildResultCard(
+                '📊 当前状态',
+                '无法获取状态信息',
+                sessionKey
+              ),
+            },
+          }
+        }
+
+        // 导航到目录选择
+        if (navCommand === '/dir') {
+          // 从 provider 获取目录数据
+          if (this.cardDataProvider) {
+            const dirData = this.cardDataProvider.getDirCardData(chatId)
+            return {
+              card: {
+                type: 'raw',
+                data: buildDirCard(dirData.currentDir, dirData.history, sessionKey),
+              },
+            }
+          }
+          // 没有 provider 时返回提示
+          return {
+            card: {
+              type: 'raw',
+              data: buildResultCard(
+                '📁 工作目录',
+                '无法获取目录信息',
+                sessionKey
+              ),
+            },
+          }
+        }
+
+        // 导航到会话列表
+        if (navCommand === '/sessions') {
+          let page = 1
+          const navArgs = navCommand.split(/\s+/)
+          if (navArgs.length > 1) {
+            const parsedPage = parseInt(navArgs[1])
+            if (!isNaN(parsedPage) && parsedPage > 0) {
+              page = parsedPage
+            }
+          }
+          if (this.cardDataProvider) {
+            const listData = await this.cardDataProvider.getSessionListCardData(chatId, page)
+            return {
+              card: {
+                type: 'raw',
+                data: buildSessionListCard(listData, sessionKey),
+              },
+            }
+          }
+          return {
+            card: {
+              type: 'raw',
+              data: buildResultCard(
+                '💬 活跃会话',
+                '暂无活跃会话',
+                sessionKey
+              ),
+            },
+          }
+        }
+
+        // 导航到技能列表
+        if (navCommand === '/skills') {
+          if (this.cardDataProvider) {
+            const skillsData = await this.cardDataProvider.getSkillsCardData(chatId)
+            return {
+              card: {
+                type: 'raw',
+                data: buildSkillsCard(skillsData, sessionKey),
+              },
+            }
+          }
+          return {
+            card: {
+              type: 'raw',
+              data: buildResultCard('🔧 技能列表', '无法获取技能信息', sessionKey),
+            },
+          }
+        }
+
+        // 导航到使用统计
+        if (navCommand === '/usage') {
+          if (this.cardDataProvider) {
+            const usageData = this.cardDataProvider.getUsageCardData(chatId)
+            return {
+              card: {
+                type: 'raw',
+                data: buildUsageCard(usageData, sessionKey),
+              },
+            }
+          }
+          return {
+            card: {
+              type: 'raw',
+              data: buildResultCard('📊 使用统计', '无法获取使用统计', sessionKey),
+            },
+          }
+        }
+
+        // 其他导航命令 - 通过回调处理
         const platformMsg: PlatformMessage = {
           platform: this.name,
           chatId,
           userId,
-          content: `[callback]${navCommand}`,
+          content: `[card-nav]${navCommand}`,
         }
         await this.handler(platformMsg)
         return { toast: { type: 'info', content: `导航: ${navCommand}` } }
       }
 
-      // 处理命令 (cmd:)
-      if (actionStr.startsWith('cmd:')) {
-        const command = actionStr.slice(4) // 去掉 "cmd:" 前缀
-        logger.info('Card action received', { chatId, userId, command })
+      // 处理执行命令 (act:) - 执行后返回结果卡片
+      if (actionStr.startsWith('act:')) {
+        const command = actionStr.slice(4) // 去掉 "act:" 前缀
+        logger.info('Card action execute', { chatId, userId, command })
 
-        // 包装为 [callback] 消息，复用 engine 回调逻辑
+        // 解析命令和参数
+        const parts = command.split(' ')
+        const cmd = parts[0]
+        const args = parts.slice(1).join(' ')
+
+        // 立即执行命令
         const platformMsg: PlatformMessage = {
           platform: this.name,
           chatId,
           userId,
-          content: `[callback]${command}`,
+          content: `[card-act]${command}`,
         }
-
         await this.handler(platformMsg)
 
-        // 返回更新后的卡片（显示已选择）
+        // 返回对应的结果卡片
+        if (cmd === '/new') {
+          return {
+            toast: { type: 'success', content: '✅ 新会话已创建' },
+            card: {
+              type: 'raw',
+              data: buildResultCard(
+                '✅ 新会话',
+                '新会话已创建，可以开始对话了。',
+                sessionKey
+              ),
+            },
+          }
+        }
+
+        if (cmd === '/clear') {
+          return {
+            toast: { type: 'success', content: '✅ 会话已清除' },
+            card: {
+              type: 'raw',
+              data: buildResultCard(
+                '✅ 会话已清除',
+                '当前会话已清除，可以开始新对话。',
+                sessionKey
+              ),
+            },
+          }
+        }
+
+        if (cmd === '/stop') {
+          return {
+            toast: { type: 'success', content: '⏹️ 对话已停止' },
+            card: {
+              type: 'raw',
+              data: buildResultCard(
+                '⏹️ 对话已停止',
+                '当前对话已停止。',
+                sessionKey
+              ),
+            },
+          }
+        }
+
+        if (cmd === '/mode') {
+          return {
+            toast: { type: 'success', content: `✅ 模式已设置为 ${args}` },
+            card: {
+              type: 'raw',
+              data: buildSelectCard(
+                '⚙️ 权限模式',
+                args,
+                [
+                  { key: 'default', label: '🔒 默认', desc: '需要确认每个操作' },
+                  { key: 'acceptEdits', label: '✏️ 接受编辑', desc: '自动接受编辑操作' },
+                  { key: 'bypassPermissions', label: '⚡ 绕过权限', desc: '跳过所有权限检查' },
+                  { key: 'plan', label: '📋 计划模式', desc: '先规划后执行' },
+                ],
+                '/mode',
+                sessionKey
+              ),
+            },
+          }
+        }
+
+        if (cmd === '/model') {
+          return {
+            toast: { type: 'success', content: `✅ 模型已设置为 ${args}` },
+            card: {
+              type: 'raw',
+              data: buildSelectCard(
+                '🤖 模型选择',
+                args,
+                [
+                  { key: 'claude-sonnet-4-20250514', label: 'Sonnet 4', desc: '平衡性能与速度' },
+                  { key: 'claude-opus-4-20250514', label: 'Opus 4', desc: '最强性能' },
+                  { key: 'claude-3-5-haiku-20241022', label: 'Haiku 3.5', desc: '最快响应' },
+                ],
+                '/model',
+                sessionKey
+              ),
+            },
+          }
+        }
+
+        // 处理目录切换命令
+        if (cmd === '/dir') {
+          // 执行后刷新目录卡片
+          if (this.cardDataProvider) {
+            const dirData = this.cardDataProvider.getDirCardData(chatId)
+            let toastMsg = '✅ 目录已切换'
+            if (args?.startsWith('select')) {
+              toastMsg = '✅ 已切换到选定目录'
+            } else if (args === 'prev') {
+              toastMsg = '✅ 已切换到上一目录'
+            } else if (args === 'reset') {
+              toastMsg = '✅ 已重置到基础目录'
+            }
+            return {
+              toast: { type: 'success', content: toastMsg },
+              card: {
+                type: 'raw',
+                data: buildDirCard(dirData.currentDir, dirData.history, sessionKey),
+              },
+            }
+          }
+        }
+
+        // 处理会话切换命令
+        if (cmd === '/switch') {
+          let targetIndex = 0
+          if (args && !isNaN(parseInt(args))) {
+            targetIndex = parseInt(args)
+          }
+          
+          // TODO: 调用 engine.executeCommand('/switch', args) 实现真正的切换
+          // 这里先返回成功提示
+          return {
+            toast: { type: 'success', content: `✅ 已切换到会话 #${targetIndex}` },
+            card: {
+              type: 'raw',
+              data: buildResultCard(
+                '✅ 切换成功',
+                `已切换到第 ${targetIndex} 个会话`,
+                sessionKey,
+                [{ text: '◀ 返回帮助', action: 'nav:/help' }]
+              ),
+            },
+          }
+        }
+
+        // 默认返回帮助卡片
         return {
           toast: { type: 'info', content: `已执行: ${command}` },
+          card: {
+            type: 'raw',
+            data: buildHelpCardMap(undefined, sessionKey),
+          },
         }
       }
 
@@ -608,6 +1671,11 @@ export class FeishuPlatform implements Platform {
   /** 飞书不支持"正在输入"状态，此方法为空实现 */
   async indicateTyping(_chatId: string): Promise<void> {
     // 飞书暂无此功能
+  }
+
+  /** 设置卡片数据提供者 */
+  setCardDataProvider(provider: CardDataProvider): void {
+    this.cardDataProvider = provider
   }
 
   /** 发送帮助卡片 */

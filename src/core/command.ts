@@ -18,6 +18,7 @@ const COMMANDS: CommandType[] = [
   'dir',
   'skills',
   'usage',
+  'switch',
 ]
 
 /** 解析命令 */
@@ -49,7 +50,8 @@ export function getHelpText(): string {
 
 会话管理:
   /new [prompt]      - 创建新会话并开始对话
-  /sessions          - 列出所有活跃会话
+  /sessions          - 列出 Claude Code 历史会话
+  /switch <n>        - 切换到第 n 个历史会话
   /clear             - 清除当前会话
   /stop              - 停止当前对话
 
