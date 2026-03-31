@@ -29,7 +29,8 @@ export function parseCommand(content: string): ParsedCommand {
   }
 
   const parts = trimmed.slice(1).split(/\s+/)
-  const cmd = parts[0]?.toLowerCase() as CommandType
+  // 去掉 Telegram 群聊中 /command@botname 的 @botname 后缀
+  const cmd = parts[0]?.replace(/@.*$/, '').toLowerCase() as CommandType
   const args = parts.slice(1).join(' ')
 
   if (!COMMANDS.includes(cmd)) {
