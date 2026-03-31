@@ -137,14 +137,50 @@ function extractClaudeCodeConfig(settings: ClaudeCodeSettings): Partial<AppConfi
 
 /** 解析 JSONC（带注释的 JSON） */
 function parseJSONC(content: string): unknown {
-  // 移除单行注释和多行注释
-  let result = content
-    // 移除多行注释 /* ... */
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    // 移除单行注释 // ...
-    .replace(/\/\/.*$/gm, '')
-    // 移除尾随逗号（JSONC 允许）
-    .replace(/,(\s*[}\]])/g, '$1')
+  // 逐字符处理，区分字符串内外，只移除字符串外的注释
+  let result = ''
+  let i = 0
+  let inString = false
+  let escape = false
+
+  while (i < content.length) {
+    const ch = content[i]
+
+    if (inString) {
+      result += ch
+      if (escape) {
+        escape = false
+      } else if (ch === '\\') {
+        escape = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      i++
+    } else {
+      // 检查多行注释 /* ... */
+      if (ch === '/' && content[i + 1] === '*') {
+        const end = content.indexOf('*/', i + 2)
+        i = end === -1 ? content.length : end + 2
+      }
+      // 检查单行注释 // ...
+      else if (ch === '/' && content[i + 1] === '/') {
+        const end = content.indexOf('\n', i + 2)
+        i = end === -1 ? content.length : end
+      }
+      // 进入字符串
+      else if (ch === '"') {
+        inString = true
+        result += ch
+        i++
+      } else {
+        result += ch
+        i++
+      }
+    }
+  }
+
+  // 移除尾随逗号（JSONC 允许）
+  result = result.replace(/,(\s*[}\]])/g, '$1')
 
   return JSON.parse(result)
 }

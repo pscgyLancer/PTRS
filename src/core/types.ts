@@ -93,6 +93,8 @@ export interface PlatformConfigBase {
 /** Telegram 配置 */
 export interface TelegramConfig extends PlatformConfigBase {
   token: string
+  /** 代理地址，如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080 */
+  proxy?: string
 }
 
 /** 飞书配置 */

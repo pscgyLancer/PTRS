@@ -32,6 +32,12 @@
       // 支持环境变量替换: ${TELEGRAM_BOT_TOKEN}
       "token": "${TELEGRAM_BOT_TOKEN}",
 
+      // 代理地址（可选）
+      // 如果无法直连 Telegram API，可配置 HTTP/SOCKS5 代理
+      // 示例: "http://127.0.0.1:7890" 或 "socks5://127.0.0.1:1080"
+      // 也可通过环境变量 HTTPS_PROXY / HTTP_PROXY 设置
+      // "proxy": "http://127.0.0.1:7890",
+
       // 允许访问的用户 ID 列表
       // 留空则允许所有用户访问
       // 示例: ["123456789", "987654321"]

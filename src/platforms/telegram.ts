@@ -1,6 +1,7 @@
 // Telegram 平台实现
 
 import { Bot, Context, BotError, InlineKeyboard } from 'grammy'
+import { HttpsProxyAgent } from 'https-proxy-agent'
 import type { Platform, PlatformMessage, MessageHandler, SendOptions, TelegramConfig, StreamingController, InlineKeyboardRow } from '../core/types.js'
 import { logger } from '../utils/logger.js'
 
@@ -220,7 +221,24 @@ export class TelegramPlatform implements Platform {
 
   constructor(config: TelegramConfig) {
     this.config = config
-    this.bot = new Bot(config.token)
+
+    // 仅使用配置文件中的 proxy，不读环境变量（避免影响 Claude API / 飞书）
+    const botOptions = config.proxy
+      ? {
+          client: {
+            baseFetchConfig: {
+              agent: new HttpsProxyAgent(config.proxy),
+              compress: true,
+            },
+          },
+        }
+      : {}
+
+    this.bot = new Bot(config.token, botOptions)
+    
+    if (config.proxy) {
+      logger.info('Telegram using proxy', { proxy: config.proxy.replace(/\/\/.*@/, '//***@') })
+    }
     this.setupMiddleware()
   }
 
@@ -309,12 +327,21 @@ export class TelegramPlatform implements Platform {
   async start(handler: MessageHandler): Promise<void> {
     this.handler = handler
 
-    // 启动 bot (long polling)
-    await this.bot.start()
+    // 先测试 API 连通性
+    try {
+      const me = await this.bot.api.getMe()
+      logger.info('Telegram bot connected', { username: me.username, id: me.id, proxy: this.config.proxy || 'none' })
+    } catch (error) {
+      logger.error('Telegram API connection failed', { error: String(error), proxy: this.config.proxy || 'none' })
+      throw error
+    }
 
-    // 获取 bot 信息
-    const me = await this.bot.api.getMe()
-    logger.info('Telegram bot started', { username: me.username, id: me.id })
+    // 启动 bot (long polling)
+    this.bot.start({
+      onStart: () => {
+        logger.info('Telegram long polling started')
+      },
+    })
   }
 
   /** 构建 InlineKeyboard */
