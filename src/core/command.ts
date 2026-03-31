@@ -63,8 +63,6 @@ export function getHelpText(): string {
                        /dir        - 显示历史记录
                        /dir <n>    - 切换到历史记录第n个
                        /dir <path> - 切换到指定路径
-                       /dir -      - 切换到上一个目录
-                       /dir reset  - 重置到基础目录
 
 信息查看:
   /status            - 查看当前会话状态

@@ -35,6 +35,7 @@ export interface Agent {
   ): Promise<{ sessionId: string; result: string }>
   clearSession?(sessionId: string): void
   listSessions?(ctx?: unknown): Promise<AgentSessionInfo[]>
+  setCwd?(cwd: string): void
 }
 
 /** Platform 消息 */
@@ -62,6 +63,7 @@ export interface Platform {
   send(chatId: string, text: string, options?: SendOptions): Promise<void>
   sendStreaming?(chatId: string, options?: SendOptions): Promise<StreamingController>
   sendHelpCard?(chatId: string, groupKey?: string): Promise<void>
+  sendDirCard?(chatId: string, currentDir: string, history: string[]): Promise<void>
   react(chatId: string, messageId: string, emoji: string): Promise<string | void>
   unreact?(chatId: string, messageId: string, reactionId?: string): Promise<void>
   indicateTyping?(chatId: string): Promise<void>

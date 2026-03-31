@@ -77,6 +77,17 @@ export class Engine {
     return dirs
   }
 
+  /** 切换工作目录（同步更新 agent cwd 和 skill dirs） */
+  private setWorkDir(dir: string): void {
+    this.currentWorkDir = dir
+    // 同步 agent cwd
+    for (const [, agent] of this.agents) {
+      if (agent.setCwd) agent.setCwd(dir)
+    }
+    // 刷新 skill 目录
+    this.skills.setDirs(this.getSkillDirs())
+  }
+
   /** 获取当前项目名称 */
   private getCurrentProject(): string {
     return this.appConfig.projects[0]?.name || 'default'
@@ -737,25 +748,11 @@ export class Engine {
               const project = this.getCurrentProject()
               const dir = this.dirHistory.get(project, index)
               if (dir && existsSync(dir)) {
-                this.currentWorkDir = dir
+                this.setWorkDir(dir)
                 this.dirHistory.add(project, dir)
                 logger.info('Card action: Directory changed', { dir })
               }
             }
-          } else if (subCmd === 'prev') {
-            // act:/dir prev - 切换到上一个目录
-            const project = this.getCurrentProject()
-            const prevDir = this.dirHistory.previous(project)
-            if (prevDir && existsSync(prevDir)) {
-              this.currentWorkDir = prevDir
-              logger.info('Card action: Directory changed to previous', { dir: prevDir })
-            }
-          } else if (subCmd === 'reset') {
-            // act:/dir reset - 重置到基础目录
-            this.currentWorkDir = this.baseWorkDir
-            const project = this.getCurrentProject()
-            this.dirHistory.add(project, this.baseWorkDir)
-            logger.info('Card action: Directory reset', { dir: this.baseWorkDir })
           }
         }
         break
@@ -866,26 +863,28 @@ export class Engine {
     // 无参数 - 显示当前目录和历史
     if (!args) {
       const history = this.dirHistory.list(project)
+
+      // 飞书平台使用卡片渲染（按钮与路径同行）
+      if (platform.sendDirCard) {
+        await platform.sendDirCard(chatId, this.currentWorkDir, history)
+        return
+      }
+
+      // 其他平台使用 inlineKeyboard
       let dirText = `📁 *当前工作目录*\n\`${this.currentWorkDir}\``
       const keyboard: { text: string; callbackData: string }[][] = []
 
       if (history.length > 1) {
         dirText += `\n\n*历史记录:*`
         history.forEach((dir, i) => {
-          const marker = dir === this.currentWorkDir ? '▶️' : `${i + 1}.`
-          dirText += `\n${marker} \`${dir}\``
-        })
-        dirText += `\n\n*快速切换:*`
-
-        // 每行4个按钮
-        for (let i = 0; i < history.length; i += 4) {
-          const row: { text: string; callbackData: string }[] = []
-          for (let j = i; j < Math.min(i + 4, history.length); j++) {
-            const label = history[j] === this.currentWorkDir ? `📍 ${j + 1}` : `${j + 1}`
-            row.push({ text: label, callbackData: `/dir ${j + 1}` })
+          const isCurrent = dir === this.currentWorkDir
+          if (isCurrent) {
+            dirText += `\n▶️ \`${dir}\``
+          } else {
+            dirText += `\n\`${dir}\``
+            keyboard.push([{ text: `选择 ${dir.split(/[\\/]/).pop() || dir}`, callbackData: `/dir ${i + 1}` }])
           }
-          keyboard.push(row)
-        }
+        })
       }
 
       await platform.send(chatId, dirText, {
@@ -895,27 +894,7 @@ export class Engine {
       return
     }
 
-    const arg = args.trim().toLowerCase()
-
-    // 处理特殊命令
-    if (arg === 'reset') {
-      // 重置到基础目录
-      this.currentWorkDir = this.baseWorkDir
-      this.sessions.clear(platform.name, chatId)
-      logger.info('Working directory reset', { workDir: this.currentWorkDir })
-      await platform.send(chatId, `✅ 已重置到基础目录: ${this.currentWorkDir}`)
-      return
-    }
-
-    if (arg === '-') {
-      // 切换到上一个目录
-      const prevDir = this.dirHistory.previous(project)
-      if (!prevDir) {
-        await platform.send(chatId, '❌ 没有上一个目录')
-        return
-      }
-      args = prevDir
-    }
+    const arg = args.trim()
 
     // 尝试解析为序号
     const index = parseInt(args, 10)
@@ -941,7 +920,7 @@ export class Engine {
     }
 
     // 切换目录
-    this.currentWorkDir = newDir
+    this.setWorkDir(newDir)
     this.dirHistory.add(project, newDir)
 
     // 清理会话（参考 cc-connect）

@@ -21,7 +21,7 @@ interface HelpCardGroup {
 const helpGroups: HelpCardGroup[] = [
   {
     key: 'session',
-    title: '💬 会话管理',
+    title: '会话管理',
     items: [
       { command: '/new', desc: '创建新会话', action: 'act:/new' },
       { command: '/sessions', desc: '列出活跃会话', action: 'nav:/sessions' },
@@ -32,7 +32,7 @@ const helpGroups: HelpCardGroup[] = [
   },
   {
     key: 'config',
-    title: '⚙️ 配置设置',
+    title: 'Agent配置',
     items: [
       { command: '/mode', desc: '设置权限模式', action: 'nav:/mode' },
       { command: '/model', desc: '设置模型', action: 'nav:/model' },
@@ -41,14 +41,14 @@ const helpGroups: HelpCardGroup[] = [
   },
   {
     key: 'info',
-    title: '📊 信息查看',
+    title: '工具',
     items: [
       { command: '/skills', desc: '列出可用技能', action: 'nav:/skills' },
     ],
   },
   {
     key: 'system',
-    title: '🔧 系统',
+    title: '系统',
     items: [
       { command: '/status', desc: '查看当前状态', action: 'nav:/status' },
       { command: '/usage', desc: '查看使用统计', action: 'nav:/usage' },
@@ -354,105 +354,60 @@ function buildDirCard(
   // 当前目录
   elements.push({
     tag: 'markdown',
-    content: `📁 *当前工作目录*\n\`${currentDir}\``,
+    content: `📁 **当前工作目录**\n\`${currentDir}\``,
   })
 
   if (history.length > 1) {
     elements.push({ tag: 'hr' })
-    elements.push({ tag: 'markdown', content: '*历史记录:*' })
+    elements.push({ tag: 'markdown', content: '**历史记录:**' })
 
-    // 每个目录一行，带选择按钮
+    // 每个目录一行
     for (let i = 0; i < history.length; i++) {
       const dir = history[i]
       const isCurrent = dir === currentDir
-      const marker = isCurrent ? '▶️' : `${i + 1}.`
       const displayPath = truncPath(dir)
 
-      elements.push({
-        tag: 'column_set',
-        flex_mode: 'none',
-        columns: [
-          {
-            tag: 'column',
-            width: 'weighted',
-            weight: 5,
-            vertical_align: 'center',
-            elements: [
-              {
-                tag: 'markdown',
-                content: `${marker} \`${displayPath}\``,
-              },
-            ],
-          },
-          {
-            tag: 'column',
-            width: 'auto',
-            vertical_align: 'center',
-            elements: [
-              {
+      if (isCurrent) {
+        // 当前目录只显示文本，不显示按钮
+        elements.push({
+          tag: 'markdown',
+          content: `▶️ \`${displayPath}\``,
+        })
+      } else {
+        // 非当前目录带选择按钮
+        elements.push({
+          tag: 'column_set',
+          flex_mode: 'none',
+          columns: [
+            {
+              tag: 'column',
+              width: 'weighted',
+              weight: 5,
+              vertical_align: 'center',
+              elements: [{ tag: 'markdown', content: `\`${displayPath}\`` }],
+            },
+            {
+              tag: 'column',
+              width: 'auto',
+              vertical_align: 'center',
+              elements: [{
                 tag: 'button',
-                text: { tag: 'plain_text', content: isCurrent ? '📍 当前' : '选择' },
-                type: isCurrent ? 'primary' : 'default',
+                text: { tag: 'plain_text', content: '选择' },
+                type: 'default',
                 value: {
-                  action: isCurrent ? '' : `act:/dir select ${i + 1}`,
+                  action: `act:/dir select ${i + 1}`,
                   ...(sessionKey ? { session_key: sessionKey } : {}),
                 },
-              },
-            ],
-          },
-        ],
-      })
+              }],
+            },
+          ],
+        })
+      }
     }
   }
 
-  // 操作按钮行
-  const actionBtns = []
-  if (history.length >= 2) {
-    actionBtns.push({
-      tag: 'column',
-      width: 'weighted',
-      weight: 1,
-      vertical_align: 'center',
-      horizontal_align: 'center',
-      elements: [
-        {
-          tag: 'button',
-          text: { tag: 'plain_text', content: '⬅ 上一目录' },
-          type: 'default',
-          value: {
-            action: 'act:/dir prev',
-            ...(sessionKey ? { session_key: sessionKey } : {}),
-          },
-        },
-      ],
-    })
-  }
-  actionBtns.push({
-    tag: 'column',
-    width: 'weighted',
-    weight: 1,
-    vertical_align: 'center',
-    horizontal_align: 'center',
-    elements: [
-      {
-        tag: 'button',
-        text: { tag: 'plain_text', content: '🔄 重置' },
-        type: 'default',
-        value: {
-          action: 'act:/dir reset',
-          ...(sessionKey ? { session_key: sessionKey } : {}),
-        },
-      },
-    ],
-  })
-  elements.push({ tag: 'hr' })
-  elements.push({
-    tag: 'column_set',
-    flex_mode: 'none',
-    columns: actionBtns,
-  })
-
   // 返回按钮
+  elements.push({ tag: 'hr' })
   elements.push({
     tag: 'column_set',
     flex_mode: 'none',
@@ -463,17 +418,15 @@ function buildDirCard(
         weight: 1,
         vertical_align: 'center',
         horizontal_align: 'center',
-        elements: [
-          {
-            tag: 'button',
-            text: { tag: 'plain_text', content: '◀ 返回帮助' },
-            type: 'default',
-            value: {
-              action: 'nav:/help',
-              ...(sessionKey ? { session_key: sessionKey } : {}),
-            },
+        elements: [{
+          tag: 'button',
+          text: { tag: 'plain_text', content: '◀ 返回帮助' },
+          type: 'default',
+          value: {
+            action: 'nav:/help',
+            ...(sessionKey ? { session_key: sessionKey } : {}),
           },
-        ],
+        }],
       },
     ],
   })
@@ -1517,16 +1470,8 @@ export class FeishuPlatform implements Platform {
           // 执行后刷新目录卡片
           if (this.cardDataProvider) {
             const dirData = this.cardDataProvider.getDirCardData(chatId)
-            let toastMsg = '✅ 目录已切换'
-            if (args?.startsWith('select')) {
-              toastMsg = '✅ 已切换到选定目录'
-            } else if (args === 'prev') {
-              toastMsg = '✅ 已切换到上一目录'
-            } else if (args === 'reset') {
-              toastMsg = '✅ 已重置到基础目录'
-            }
             return {
-              toast: { type: 'success', content: toastMsg },
+              toast: { type: 'success', content: '✅ 已切换到选定目录' },
               card: {
                 type: 'raw',
                 data: buildDirCard(dirData.currentDir, dirData.history, sessionKey),
@@ -1676,6 +1621,24 @@ export class FeishuPlatform implements Platform {
   /** 设置卡片数据提供者 */
   setCardDataProvider(provider: CardDataProvider): void {
     this.cardDataProvider = provider
+  }
+
+  /** 发送目录选择卡片（独立消息） */
+  async sendDirCard(chatId: string, currentDir: string, history: string[]): Promise<void> {
+    try {
+      const sessionKey = `feishu:${chatId}`
+      const card = buildDirCard(currentDir, history, sessionKey)
+      await this.client.im.message.create({
+        params: { receive_id_type: 'chat_id' },
+        data: {
+          receive_id: chatId,
+          msg_type: 'interactive',
+          content: JSON.stringify(card),
+        },
+      })
+    } catch (error) {
+      logger.error('Error sending dir card', { chatId, error: String(error) })
+    }
   }
 
   /** 发送帮助卡片 */
