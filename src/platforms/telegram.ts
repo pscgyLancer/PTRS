@@ -85,16 +85,20 @@ class TelegramStreamingController implements StreamingController {
   private typewriterMode: boolean = true
   private charsPerUpdate: number = 5 // 每次更新增加 5 个字符
 
-  constructor(bot: Bot, chatId: string, parseMode?: 'Markdown' | 'HTML') {
+  private threadId?: number
+
+  constructor(bot: Bot, chatId: string, parseMode?: 'Markdown' | 'HTML', threadId?: number) {
     this.bot = bot
     this.chatId = chatId
     this.parseMode = parseMode
+    this.threadId = threadId
   }
 
   async init(): Promise<void> {
     try {
       const msg = await this.bot.api.sendMessage(this.chatId, '...', {
         parse_mode: this.parseMode,
+        message_thread_id: this.threadId,
       })
       this.messageIds = [msg.message_id]
     } catch (error) {
@@ -198,6 +202,7 @@ class TelegramStreamingController implements StreamingController {
     for (let i = this.messageIds.length; i < chunks.length; i++) {
       const msg = await this.bot.api.sendMessage(this.chatId, chunks[i], {
         parse_mode: this.parseMode,
+        message_thread_id: this.threadId,
       })
       this.messageIds.push(msg.message_id)
     }
@@ -232,6 +237,7 @@ class TelegramStreamingController implements StreamingController {
     for (const chunk of chunks) {
       const msg = await this.bot.api.sendMessage(this.chatId, chunk, {
         parse_mode: this.parseMode,
+        message_thread_id: this.threadId,
       })
       this.messageIds.push(msg.message_id)
     }
@@ -272,6 +278,15 @@ export class TelegramPlatform implements Platform {
   private bot: Bot
   private config: TelegramConfig
   private handler?: MessageHandler
+
+  /** 解析复合 chatId（chatId 或 chatId:threadId） */
+  private parseChatId(chatId: string): { chatId: string; threadId?: number } {
+    const idx = chatId.indexOf(':')
+    if (idx !== -1) {
+      return { chatId: chatId.slice(0, idx), threadId: Number(chatId.slice(idx + 1)) }
+    }
+    return { chatId }
+  }
 
   constructor(config: TelegramConfig) {
     this.config = config
@@ -331,14 +346,17 @@ export class TelegramPlatform implements Platform {
           replyTo: msg.reply_to_message ? String(msg.reply_to_message.message_id) : undefined,
         }
 
-        await this.handler(platformMsg)
+        // 论坛 topic 隔离：将 message_thread_id 编码进 chatId
+        if (msg.message_thread_id !== undefined) {
+          platformMsg.chatId = `${msg.chat.id}:${msg.message_thread_id}`
+        }
+
+        // 不 await handler，允许多条消息并发处理（不同 topic 不互相阻塞）
+        this.handler(platformMsg).catch((error) => {
+          logger.error('Error in message handler', { error: String(error), chatId: platformMsg.chatId })
+        })
       } catch (error) {
         logger.error('Error handling Telegram message', { error: String(error) })
-        try {
-          await ctx.reply('处理消息时发生错误')
-        } catch {
-          // 忽略回复错误
-        }
       }
     })
 
@@ -353,9 +371,11 @@ export class TelegramPlatform implements Platform {
       if (!data || !msg) return
 
       // 构造平台消息，将回调数据作为内容
+      const threadId = (msg as unknown as Record<string, unknown>).message_thread_id as number | undefined
+      const composedChatId = threadId !== undefined ? `${msg.chat.id}:${threadId}` : String(msg.chat.id)
       const platformMsg: PlatformMessage = {
         platform: this.name,
-        chatId: String(msg.chat.id),
+        chatId: composedChatId,
         userId: String(query.from.id),
         content: `\[callback\]${data}`,
         messageId: String(msg.message_id),
@@ -418,22 +438,25 @@ export class TelegramPlatform implements Platform {
 
   /** 发送消息 */
   async send(chatId: string, text: string, options?: SendOptions): Promise<void> {
+    const { chatId: realChatId, threadId } = this.parseChatId(chatId)
     try {
       const keyboard = this.buildInlineKeyboard(options?.inlineKeyboard)
-      await this.bot.api.sendMessage(chatId, text, {
+      await this.bot.api.sendMessage(realChatId, text, {
         parse_mode: options?.parseMode === 'text' ? undefined : options?.parseMode,
         reply_to_message_id: options?.replyTo ? Number(options.replyTo) : undefined,
         reply_markup: keyboard,
+        message_thread_id: threadId,
       })
     } catch (error) {
-      logger.error('Error sending Telegram message', { chatId, error: String(error) })
+      logger.error('Error sending Telegram message', { chatId: realChatId, error: String(error) })
       // 如果 Markdown 解析失败，尝试发送纯文本
       if (options?.parseMode === 'Markdown') {
         try {
           const keyboard = this.buildInlineKeyboard(options?.inlineKeyboard)
-          await this.bot.api.sendMessage(chatId, text, {
+          await this.bot.api.sendMessage(realChatId, text, {
             parse_mode: undefined,
             reply_markup: keyboard,
+            message_thread_id: threadId,
           })
         } catch {
           // 忽略
@@ -444,6 +467,7 @@ export class TelegramPlatform implements Platform {
 
   /** 发送帮助菜单 */
   async sendHelpMenu(chatId: string, groupKey?: string): Promise<void> {
+    const { chatId: realChatId, threadId } = this.parseChatId(chatId)
     const normalizedKey = (groupKey || defaultHelpGroupKey).toLowerCase().trim()
     const currentGroup = helpMenuGroups.find(g => g.key === normalizedKey) || helpMenuGroups[0]
 
@@ -490,12 +514,13 @@ export class TelegramPlatform implements Platform {
     keyboard.row({ text: '📋 主菜单', callback_data: 'act:/help' })
 
     try {
-      await this.bot.api.sendMessage(chatId, text, {
+      await this.bot.api.sendMessage(realChatId, text, {
         parse_mode: 'Markdown',
         reply_markup: keyboard,
+        message_thread_id: threadId,
       })
     } catch (error) {
-      logger.error('Error sending help menu', { chatId, error: String(error) })
+      logger.error('Error sending help menu', { chatId: realChatId, error: String(error) })
       // 降级：发送纯文本帮助
       await this.send(chatId, `🤖 *AI-IM Bridge 帮助*\n\n${commandList}`, { parseMode: 'Markdown' })
     }
@@ -503,19 +528,20 @@ export class TelegramPlatform implements Platform {
 
   /** 编辑已有消息 */
   async editMessage(chatId: string, messageId: string, text: string, options?: SendOptions): Promise<void> {
+    const { chatId: realChatId } = this.parseChatId(chatId)
     try {
       const keyboard = this.buildInlineKeyboard(options?.inlineKeyboard)
-      await this.bot.api.editMessageText(chatId, Number(messageId), text, {
+      await this.bot.api.editMessageText(realChatId, Number(messageId), text, {
         parse_mode: options?.parseMode === 'text' ? undefined : options?.parseMode,
         reply_markup: keyboard,
       })
     } catch (error) {
-      logger.error('Error editing Telegram message', { chatId, messageId, error: String(error) })
+      logger.error('Error editing Telegram message', { chatId: realChatId, messageId, error: String(error) })
       // Markdown 解析失败时尝试纯文本
       if (options?.parseMode === 'Markdown') {
         try {
           const keyboard = this.buildInlineKeyboard(options?.inlineKeyboard)
-          await this.bot.api.editMessageText(chatId, Number(messageId), text, {
+          await this.bot.api.editMessageText(realChatId, Number(messageId), text, {
             parse_mode: undefined,
             reply_markup: keyboard,
           })
@@ -528,44 +554,50 @@ export class TelegramPlatform implements Platform {
 
   /** 开始流式发送消息 */
   async sendStreaming(chatId: string, options?: SendOptions): Promise<StreamingController> {
+    const { chatId: realChatId, threadId } = this.parseChatId(chatId)
     try {
       const parseMode = options?.parseMode === 'text' ? undefined : options?.parseMode
-      const controller = new TelegramStreamingController(this.bot, chatId, parseMode)
+      const controller = new TelegramStreamingController(this.bot, realChatId, parseMode, threadId)
       await controller.init()
       return controller
     } catch (error) {
-      logger.error('Failed to start streaming', { error: String(error), chatId })
+      logger.error('Failed to start streaming', { error: String(error), chatId: realChatId })
       throw error
     }
   }
 
   /** 对消息添加表情反应 */
   async react(chatId: string, messageId: string, emoji: string): Promise<string> {
+    const { chatId: realChatId } = this.parseChatId(chatId)
     try {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      await this.bot.api.setMessageReaction(chatId, Number(messageId), [{ type: 'emoji', emoji }] as any)
+      await this.bot.api.setMessageReaction(realChatId, Number(messageId), [{ type: 'emoji', emoji }] as any)
       return 'ok' // 返回标识表示成功
     } catch (error) {
-      logger.error('Error reacting to Telegram message', { chatId, messageId, error: String(error) })
+      logger.error('Error reacting to Telegram message', { chatId: realChatId, messageId, error: String(error) })
       return ''
     }
   }
 
   /** 移除表情反应 */
   async unreact(chatId: string, messageId: string): Promise<void> {
+    const { chatId: realChatId } = this.parseChatId(chatId)
     try {
-      await this.bot.api.setMessageReaction(chatId, Number(messageId), [])
+      await this.bot.api.setMessageReaction(realChatId, Number(messageId), [])
     } catch (error) {
-      logger.error('Error removing reaction from Telegram message', { chatId, messageId, error: String(error) })
+      logger.error('Error removing reaction from Telegram message', { chatId: realChatId, messageId, error: String(error) })
     }
   }
 
   /** 发送"正在输入"状态 */
   async indicateTyping(chatId: string): Promise<void> {
+    const { chatId: realChatId, threadId } = this.parseChatId(chatId)
     try {
-      await this.bot.api.sendChatAction(chatId, 'typing')
+      await this.bot.api.sendChatAction(realChatId, 'typing', {
+        message_thread_id: threadId,
+      })
     } catch (error) {
-      logger.error('Error sending typing indicator', { chatId, error: String(error) })
+      logger.error('Error sending typing indicator', { chatId: realChatId, error: String(error) })
     }
   }
 
