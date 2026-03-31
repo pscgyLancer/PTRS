@@ -17,7 +17,6 @@ const COMMANDS: CommandType[] = [
   'stop',
   'dir',
   'skills',
-  'usage',
   'switch',
 ]
 
@@ -66,7 +65,6 @@ export function getHelpText(): string {
 
 信息查看:
   /status            - 查看当前会话状态
-  /usage             - 查看使用情况统计
   /skills            - 列出可用技能/工具
   /help              - 显示此帮助`
 }

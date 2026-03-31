@@ -1,7 +1,7 @@
 // 飞书平台实现
 
 import * as lark from '@larksuiteoapi/node-sdk'
-import type { Platform, PlatformMessage, MessageHandler, SendOptions, FeishuConfig, StreamingController, InlineKeyboardRow, CardDataProvider, SkillsCardData, UsageCardData } from '../core/types.js'
+import type { Platform, PlatformMessage, MessageHandler, SendOptions, FeishuConfig, StreamingController, InlineKeyboardRow, CardDataProvider, SkillsCardData } from '../core/types.js'
 import { logger } from '../utils/logger.js'
 
 // ============== 帮助卡片类型定义 ==============
@@ -51,7 +51,6 @@ const helpGroups: HelpCardGroup[] = [
     title: '系统',
     items: [
       { command: '/status', desc: '查看当前状态', action: 'nav:/status' },
-      { command: '/usage', desc: '查看使用统计', action: 'nav:/usage' },
     ],
   },
 ]
@@ -820,56 +819,6 @@ function buildSkillsCard(
   }
 }
 
-/** 构建使用统计卡片 */
-function buildUsageCard(
-  data: UsageCardData,
-  sessionKey?: string
-): Record<string, unknown> {
-  const elements: Record<string, unknown>[] = []
-
-  if (data.requests === 0) {
-    elements.push({ tag: 'markdown', content: '暂无使用记录' })
-  } else {
-    elements.push({
-      tag: 'markdown',
-      content: `**请求次数:** ${data.requests}\n**最后使用:** ${data.lastUsed?.toLocaleString() || '-'}`,
-    })
-  }
-
-  // 返回按钮
-  elements.push({ tag: 'hr' })
-  elements.push({
-    tag: 'column_set',
-    flex_mode: 'none',
-    columns: [{
-      tag: 'column',
-      width: 'weighted',
-      weight: 1,
-      vertical_align: 'center',
-      horizontal_align: 'center',
-      elements: [{
-        tag: 'button',
-        text: { tag: 'plain_text', content: '◀ 返回帮助' },
-        type: 'default',
-        value: {
-          action: 'nav:/help',
-          ...(sessionKey ? { session_key: sessionKey } : {}),
-        },
-      }],
-    }],
-  })
-
-  return {
-    schema: '2.0',
-    config: { wide_screen_mode: true },
-    header: {
-      title: { tag: 'plain_text', content: '📊 使用统计' },
-      template: 'green',
-    },
-    body: { elements },
-  }
-}
-
 /** 将 inlineKeyboard 转为飞书卡片 column_set 元素（Schema V2 不支持 action 标签） */
 function buildActions(keyboard: InlineKeyboardRow[], sessionKey?: string): Record<string, unknown>[] {
   return keyboard.map(row => {
@@ -1332,25 +1281,6 @@ export class FeishuPlatform implements Platform {
           }
         }
 
-        // 导航到使用统计
-        if (navCommand === '/usage') {
-          if (this.cardDataProvider) {
-            const usageData = this.cardDataProvider.getUsageCardData(chatId)
-            return {
-              card: {
-                type: 'raw',
-                data: buildUsageCard(usageData, sessionKey),
-              },
-            }
-          }
-          return {
-            card: {
-              type: 'raw',
-              data: buildResultCard('📊 使用统计', '无法获取使用统计', sessionKey),
-            },
-          }
-        }
-
         // 其他导航命令 - 通过回调处理
         const platformMsg: PlatformMessage = {
           platform: this.name,
@@ -1694,11 +1624,6 @@ export class FeishuPlatform implements Platform {
       case 'skills': {
         const skillsData = await this.cardDataProvider.getSkillsCardData(chatId)
         card = buildSkillsCard(skillsData, sessionKey)
-        break
-      }
-      case 'usage': {
-        const usageData = this.cardDataProvider.getUsageCardData(chatId)
-        card = buildUsageCard(usageData, sessionKey)
         break
       }
       default:

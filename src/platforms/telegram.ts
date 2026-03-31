@@ -53,7 +53,6 @@ const helpMenuGroups: HelpMenuGroup[] = [
     title: '📊 系统',
     items: [
       { command: '/status', desc: '查看当前状态', action: 'act:/status' },
-      { command: '/usage', desc: '查看使用统计', action: 'act:/usage' },
     ],
   },
 ]

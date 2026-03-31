@@ -3,7 +3,7 @@
 import { existsSync } from 'fs'
 import { isAbsolute, resolve } from 'path'
 import { homedir } from 'os'
-import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, StreamingController, DirCardData, StatusCardData, SessionListCardData, SkillsCardData, UsageCardData } from './types.js'
+import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, StreamingController, DirCardData, StatusCardData, SessionListCardData, SkillsCardData } from './types.js'
 import { SessionManager } from './session.js'
 import { parseCommand, getHelpText } from './command.js'
 import { logger } from '../utils/logger.js'
@@ -28,7 +28,6 @@ export class Engine {
   private currentWorkDir: string
   private baseWorkDir: string
   private dirHistory: DirHistory
-  private usageStats: Map<string, { requests: number; tokens: number; lastUsed: Date }>
   private activeChats: Set<string>
   private skills: SkillRegistry
   private startTime: Date
@@ -56,7 +55,6 @@ export class Engine {
     this.skills = new SkillRegistry()
     this.skills.setDirs(this.getSkillDirs())
 
-    this.usageStats = new Map()
     this.activeChats = new Set()
     this.startTime = new Date()
     logger.info('Engine initialized', {
@@ -170,16 +168,6 @@ export class Engine {
       .map(s => ({ name: s.name, description: s.description }))
 
     return { builtinTools, projectSkills, globalSkills, projectDir, globalDir }
-  }
-
-  /** 获取使用统计卡片数据 */
-  getUsageCardData(chatId: string): UsageCardData {
-    const chatKey = `feishu:${chatId}`
-    const stats = this.usageStats.get(chatKey)
-    if (!stats) {
-      return { requests: 0, lastUsed: null }
-    }
-    return { requests: stats.requests, lastUsed: stats.lastUsed }
   }
 
   /** 处理平台消息 */
@@ -464,9 +452,6 @@ export class Engine {
         sessionId: result.sessionId,
         duration: `${duration}ms`
       })
-
-      // 更新使用统计
-      this.updateUsageStats(chatKey, duration)
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error)
       logger.error('Agent error', { chatId: msg.chatId, error: errMsg })
@@ -644,11 +629,6 @@ export class Engine {
         await platform.send(chatId, await this.getSkillsText(), { parseMode: 'Markdown' })
         break
 
-      case 'usage':
-        // 查看使用情况统计
-        await platform.send(chatId, this.getUsageStats(chatKey), { parseMode: 'Markdown' })
-        break
-
       case 'clear':
         this.sessions.clear(platform.name, chatId)
         logger.info('Session cleared', { chatId })
@@ -724,7 +704,6 @@ export class Engine {
       case 'status':
         const session = this.sessions.get(platform.name, chatId)
         const isActive = this.activeChats.has(chatKey)
-        const stats = this.usageStats.get(chatKey)
         let statusText = '📊 *当前状态*\n\n'
         statusText += `🤖 模型: ${this.currentModel}\n`
         statusText += `🔒 模式: ${this.currentMode}\n`
@@ -735,14 +714,9 @@ export class Engine {
           statusText += `ID: ${session.agentSessionId || '无'}\n`
           statusText += `项目: ${session.projectId}\n`
           statusText += `创建: ${session.createdAt.toLocaleString()}\n`
-          statusText += `更新: ${session.updatedAt.toLocaleString()}\n\n`
+          statusText += `更新: ${session.updatedAt.toLocaleString()}`
         } else {
-          statusText += `*会话信息*: 无活跃会话\n\n`
-        }
-        if (stats) {
-          statusText += `*使用统计*\n`
-          statusText += `请求数: ${stats.requests}\n`
-          statusText += `最后使用: ${stats.lastUsed.toLocaleString()}`
+          statusText += `*会话信息*: 无活跃会话`
         }
         await platform.send(chatId, statusText, { parseMode: 'Markdown' })
         break
@@ -839,30 +813,6 @@ export class Engine {
         }
         break
     }
-  }
-  private updateUsageStats(chatKey: string, duration: number): void {
-    const stats = this.usageStats.get(chatKey)
-    if (stats) {
-      stats.requests++
-      stats.lastUsed = new Date()
-    } else {
-      this.usageStats.set(chatKey, {
-        requests: 1,
-        tokens: 0,
-        lastUsed: new Date(),
-      })
-    }
-  }
-
-  /** 获取使用情况统计 */
-  private getUsageStats(chatKey: string): string {
-    const stats = this.usageStats.get(chatKey)
-    if (!stats) {
-      return '📊 *使用情况*\n\n暂无使用记录'
-    }
-    return `📊 *使用情况*\n\n` +
-      `请求次数: ${stats.requests}\n` +
-      `最后使用: ${stats.lastUsed.toLocaleString()}`
   }
 
   /** 获取可用技能列表 */

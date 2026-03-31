@@ -196,19 +196,12 @@ export interface SkillsCardData {
   globalDir: string
 }
 
-/** 使用统计卡片数据 */
-export interface UsageCardData {
-  requests: number
-  lastUsed: Date | null
-}
-
 /** 卡片数据提供者（由 Engine 实现，Platform 调用） */
 export interface CardDataProvider {
   getDirCardData(chatId: string): DirCardData
   getStatusCardData(chatId: string): StatusCardData
   getSessionListCardData(chatId: string, page?: number): Promise<SessionListCardData>
   getSkillsCardData(chatId: string): Promise<SkillsCardData>
-  getUsageCardData(chatId: string): UsageCardData
 }
 
 /** 命令类型 */
@@ -223,7 +216,6 @@ export type CommandType =
   | 'stop'
   | 'dir'
   | 'skills'
-  | 'usage'
   | 'switch'
 
 /** 命令解析结果 */
