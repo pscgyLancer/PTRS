@@ -54,6 +54,10 @@ export class Engine {
     const history = this.dirHistory.list(projectName)
     if (history.length > 0) {
       this.currentWorkDir = history[0]
+      // 同步 agent cwd 到历史恢复的目录
+      for (const [, agent] of this.agents) {
+        if (agent.setCwd) agent.setCwd(this.currentWorkDir)
+      }
     }
     this.dirHistory.add(projectName, this.currentWorkDir)
 
