@@ -59,12 +59,48 @@ const helpMenuGroups: HelpMenuGroup[] = [
 
 const defaultHelpGroupKey = 'session'
 
-/** 常驻底部菜单键盘 */
-const menuKeyboard = new Keyboard()
-  .text('/help').text('/new').text('/sessions').row()
-  .text('/mode').text('/model').text('/status')
-  .resized()
-  .persistent()
+/**
+ * 底部快捷菜单定义（唯一数据源）
+ * - command: 命令名（不含 /）
+ * - label: 底部键盘按钮中文文案
+ * - desc: Bot Command Menu 描述
+ * - 二维数组每个子数组对应键盘一行
+ */
+const menuCommands: { command: string; label: string; desc: string }[][] = [
+  [
+    { command: 'new', label: '新会话', desc: '创建新会话' },
+    { command: 'sessions', label: '历史会话', desc: '历史会话' },
+    { command: 'stop', label: '停止对话', desc: '停止对话' },
+  ],
+  [
+    { command: 'mode', label: '权限模式', desc: '权限模式' },
+    { command: 'model', label: '切换模型', desc: '设置模型' },
+    { command: 'dir', label: '工作目录', desc: '工作目录' },
+  ],
+  [
+    { command: 'skills', label: '技能列表', desc: '技能列表' },
+    { command: 'clear', label: '清除会话', desc: '清除会话' },
+    { command: 'status', label: '当前状态', desc: '当前状态' },
+  ],
+  [
+    { command: 'help', label: '帮助', desc: '帮助中心' },
+  ],
+]
+
+/** 中文标签 → /command 映射（自动生成） */
+const menuButtonMap: Record<string, string> = Object.fromEntries(
+  menuCommands.flat().map(c => [c.label, `/${c.command}`])
+)
+
+/** 底部快捷菜单键盘（自动生成） */
+const menuKeyboard = (() => {
+  const kb = new Keyboard()
+  menuCommands.forEach((row, i) => {
+    if (i > 0) kb.row()
+    row.forEach(c => kb.text(c.label))
+  })
+  return kb.resized().persistent()
+})()
 
 /** Telegram 消息限制常量 */
 const TG_LIMITS = {
@@ -285,6 +321,8 @@ export class TelegramPlatform implements Platform {
   private bot: Bot
   private config: TelegramConfig
   private handler?: MessageHandler
+  /** 已发送过 menuKeyboard 的 chatId 集合 */
+  private menuSentChats = new Set<string>()
 
   /** 解析复合 chatId（chatId 或 chatId:threadId） */
   private parseChatId(chatId: string): { chatId: string; threadId?: number } {
@@ -348,7 +386,7 @@ export class TelegramPlatform implements Platform {
           platform: this.name,
           chatId: String(msg.chat.id),
           userId: String(msg.from?.id || ''),
-          content: msg.text,
+          content: menuButtonMap[msg.text] || msg.text,
           messageId: String(msg.message_id),
           replyTo: msg.reply_to_message ? String(msg.reply_to_message.message_id) : undefined,
         }
@@ -418,17 +456,12 @@ export class TelegramPlatform implements Platform {
       throw error
     }
 
-    // 注册 bot 命令菜单
+    // 注册 bot 命令菜单（私聊 + 群聊）
     try {
-      await this.bot.api.setMyCommands([
-        { command: 'help', description: '帮助中心' },
-        { command: 'new', description: '创建新会话' },
-        { command: 'sessions', description: '历史会话' },
-        { command: 'mode', description: '权限模式' },
-        { command: 'model', description: '设置模型' },
-        { command: 'status', description: '当前状态' },
-        { command: 'clear', description: '清除会话' },
-        { command: 'stop', description: '停止对话' },
+      const commands = menuCommands.flat().map(c => ({ command: c.command, description: c.desc }))
+      await Promise.all([
+        this.bot.api.setMyCommands(commands),
+        this.bot.api.setMyCommands(commands, { scope: { type: 'all_group_chats' } }),
       ])
       logger.info('Telegram bot commands registered')
     } catch (error) {
@@ -460,16 +493,25 @@ export class TelegramPlatform implements Platform {
     return keyboard
   }
 
+  /** 获取 reply_markup：首次回复某 chat 时附带 menuKeyboard，之后不再重复发送 */
+  private getReplyMarkup(chatId: string, inlineKb?: InlineKeyboard): InlineKeyboard | typeof menuKeyboard | undefined {
+    if (inlineKb) return inlineKb
+    if (!this.menuSentChats.has(chatId)) {
+      this.menuSentChats.add(chatId)
+      return menuKeyboard
+    }
+    return undefined
+  }
+
   /** 发送消息 */
   async send(chatId: string, text: string, options?: SendOptions): Promise<void> {
     const { chatId: realChatId, threadId } = this.parseChatId(chatId)
     try {
       const inlineKb = this.buildInlineKeyboard(options?.inlineKeyboard)
-      const replyMarkup = inlineKb || menuKeyboard
       await this.bot.api.sendMessage(realChatId, text, {
         parse_mode: options?.parseMode === 'text' ? undefined : options?.parseMode,
         reply_to_message_id: options?.replyTo ? Number(options.replyTo) : undefined,
-        reply_markup: replyMarkup,
+        reply_markup: this.getReplyMarkup(realChatId, inlineKb),
         message_thread_id: threadId,
       })
     } catch (error) {
@@ -478,10 +520,9 @@ export class TelegramPlatform implements Platform {
       if (options?.parseMode === 'Markdown') {
         try {
           const inlineKb = this.buildInlineKeyboard(options?.inlineKeyboard)
-          const replyMarkup = inlineKb || menuKeyboard
           await this.bot.api.sendMessage(realChatId, text, {
             parse_mode: undefined,
-            reply_markup: replyMarkup,
+            reply_markup: this.getReplyMarkup(realChatId, inlineKb),
             message_thread_id: threadId,
           })
         } catch {
