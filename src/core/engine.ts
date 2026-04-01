@@ -224,7 +224,7 @@ export class Engine {
         const groupKey = callbackContent.replace('help:', '').trim()
         const platform = this.platforms.get(msg.platform)
         if (platform?.sendHelpMenu) {
-          await platform.sendHelpMenu(msg.chatId, groupKey)
+          await platform.sendHelpMenu(msg.chatId, groupKey, msg.messageId)
           return
         }
       }
@@ -728,7 +728,7 @@ export class Engine {
         }
         // Telegram 平台使用交互式帮助菜单
         else if (platform.name === 'telegram' && 'sendHelpMenu' in platform) {
-          await (platform as { sendHelpMenu: (chatId: string, groupKey?: string) => Promise<void> }).sendHelpMenu(chatId, args)
+          await (platform as { sendHelpMenu: (chatId: string, groupKey?: string, messageId?: string) => Promise<void> }).sendHelpMenu(chatId, args)
         }
         // 其他平台使用纯文本帮助
         else {

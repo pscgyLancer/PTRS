@@ -492,7 +492,7 @@ export class TelegramPlatform implements Platform {
   }
 
   /** 发送帮助菜单 */
-  async sendHelpMenu(chatId: string, groupKey?: string): Promise<void> {
+  async sendHelpMenu(chatId: string, groupKey?: string, messageId?: string): Promise<void> {
     const { chatId: realChatId, threadId } = this.parseChatId(chatId)
     const normalizedKey = (groupKey || defaultHelpGroupKey).toLowerCase().trim()
     const currentGroup = helpMenuGroups.find(g => g.key === normalizedKey) || helpMenuGroups[0]
@@ -537,14 +537,23 @@ export class TelegramPlatform implements Platform {
     }
 
     // 第三行：返回主菜单按钮
-    keyboard.row({ text: '📋 主菜单', callback_data: 'act:/help' })
+    keyboard.row({ text: '📋 主菜单', callback_data: `help:${defaultHelpGroupKey}` })
 
     try {
-      await this.bot.api.sendMessage(realChatId, text, {
-        parse_mode: 'Markdown',
-        reply_markup: keyboard,
-        message_thread_id: threadId,
-      })
+      if (messageId) {
+        // 编辑已有消息（来自 InlineKeyboard 回调）
+        await this.bot.api.editMessageText(realChatId, Number(messageId), text, {
+          parse_mode: 'Markdown',
+          reply_markup: keyboard,
+        })
+      } else {
+        // 发送新消息
+        await this.bot.api.sendMessage(realChatId, text, {
+          parse_mode: 'Markdown',
+          reply_markup: keyboard,
+          message_thread_id: threadId,
+        })
+      }
     } catch (error) {
       logger.error('Error sending help menu', { chatId: realChatId, error: String(error) })
       // 降级：发送纯文本帮助
