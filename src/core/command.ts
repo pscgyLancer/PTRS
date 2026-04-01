@@ -18,6 +18,7 @@ const COMMANDS: CommandType[] = [
   'dir',
   'skills',
   'switch',
+  'menu',
 ]
 
 /** 解析命令 */

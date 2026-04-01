@@ -55,6 +55,17 @@ async function main() {
   // 创建引擎
   const engine = new Engine({ appConfig: config, agents, platforms })
 
+  // 注入 outbox 发送指令到 Agent 系统提示
+  const outboxDir = engine.getOutboxDir().replace(/\\/g, '/')
+  claudeAgent.appendSystemPrompt(
+    `## 发送图片/文件给用户\n` +
+    `当你需要向用户发送图片或文件时（例如生成的截图、导出的报告等），使用 Bash 工具执行以下命令：\n` +
+    `- 发送图片: echo '{"image":"/absolute/path/to/image.png"}' > ${outboxDir}/$(date +%s%N).json\n` +
+    `- 发送文件: echo '{"file":"/absolute/path/to/file.pdf"}' > ${outboxDir}/$(date +%s%N).json\n` +
+    `- 带说明文字: echo '{"image":"/path/to/img.png","caption":"说明文字"}' > ${outboxDir}/$(date +%s%N).json\n` +
+    `注意：路径必须是绝对路径，文件必须存在。系统会自动将文件发送到用户所在的聊天窗口。`
+  )
+
   // 为支持卡片的平台设置数据提供者
   for (const [, platform] of platforms) {
     if (platform.setCardDataProvider) {

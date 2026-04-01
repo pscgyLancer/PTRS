@@ -31,11 +31,23 @@ export interface Agent {
   chat(
     prompt: string,
     sessionId: string | null,
-    onEvent: (event: AgentEvent) => void
+    onEvent: (event: AgentEvent) => void,
+    attachments?: Attachment[]
   ): Promise<{ sessionId: string; result: string }>
   clearSession?(sessionId: string): void
   listSessions?(ctx?: unknown): Promise<AgentSessionInfo[]>
   setCwd?(cwd: string): void
+}
+
+/** 附件类型 */
+export interface Attachment {
+  type: 'image' | 'file'
+  /** 文件名 */
+  name: string
+  /** MIME 类型 */
+  mimeType: string
+  /** base64 编码的数据 */
+  data: string
 }
 
 /** Platform 消息 */
@@ -48,6 +60,8 @@ export interface PlatformMessage {
   replyTo?: string
   /** 标记此消息来自 InlineKeyboard 回调（翻页等场景应编辑原消息而非发新消息） */
   isCallback?: boolean
+  /** 附件列表（图片、文件） */
+  attachments?: Attachment[]
 }
 
 /** 流式发送控制器 */
@@ -69,8 +83,14 @@ export interface Platform {
   sendHelpCard?(chatId: string, groupKey?: string): Promise<void>
   /** 发送交互式帮助菜单（Telegram 用 InlineKeyboard） */
   sendHelpMenu?(chatId: string, groupKey?: string, messageId?: string): Promise<void>
+  /** 设置/移除底部快捷键盘 */
+  setMenu?(chatId: string, action: 'set' | 'remove'): Promise<void>
   /** 以平台原生卡片样式发送命令结果（飞书用卡片，其他平台可不实现） */
   sendCommandCard?(chatId: string, command: string, args?: string): Promise<boolean>
+  /** 发送图片 */
+  sendImage?(chatId: string, imageData: Buffer, caption?: string, filename?: string): Promise<void>
+  /** 发送文件 */
+  sendFile?(chatId: string, fileData: Buffer, filename: string, caption?: string): Promise<void>
   react(chatId: string, messageId: string, emoji: string): Promise<string | void>
   unreact?(chatId: string, messageId: string, reactionId?: string): Promise<void>
   indicateTyping?(chatId: string): Promise<void>
@@ -217,6 +237,7 @@ export type CommandType =
   | 'dir'
   | 'skills'
   | 'switch'
+  | 'menu'
 
 /** 命令解析结果 */
 export interface ParsedCommand {

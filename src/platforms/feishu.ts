@@ -1,7 +1,8 @@
 // 飞书平台实现
 
 import * as lark from '@larksuiteoapi/node-sdk'
-import type { Platform, PlatformMessage, MessageHandler, SendOptions, FeishuConfig, StreamingController, InlineKeyboardRow, CardDataProvider, SkillsCardData } from '../core/types.js'
+import { Readable } from 'stream'
+import type { Platform, PlatformMessage, MessageHandler, SendOptions, FeishuConfig, StreamingController, InlineKeyboardRow, CardDataProvider, SkillsCardData, Attachment } from '../core/types.js'
 import { logger } from '../utils/logger.js'
 
 // ============== 帮助卡片类型定义 ==============
@@ -1061,15 +1062,30 @@ export class FeishuPlatform implements Platform {
       }
 
       // 解析消息内容
-      const content = this.parseContent(message.content || '', message.message_type)
+      const parsed = this.parseContent(message.content || '', message.message_type)
 
-      if (!content) return
+      if (!parsed) return
+
+      // 下载附件（如果有）
+      let attachments: Attachment[] | undefined
+      if (parsed.imageKey && message.message_id) {
+        const att = await this.downloadResource(message.message_id, parsed.imageKey, 'image')
+        if (att) attachments = [att]
+      } else if (parsed.fileKey && message.message_id) {
+        const att = await this.downloadResource(message.message_id, parsed.fileKey, 'file', parsed.fileName)
+        if (att) attachments = [att]
+      }
+
+      const content = parsed.text
+      // 非文本消息且下载失败时跳过
+      if (!content && !attachments?.length) return
 
       // 立即打印接收日志
       logger.info('Message received', {
         chatId: message.chat_id,
         user: msgData.sender?.sender_id?.open_id,
-        msg: content.slice(0, 50)
+        msg: content.slice(0, 50),
+        attachments: attachments?.length || 0,
       })
 
       const platformMsg: PlatformMessage = {
@@ -1078,6 +1094,7 @@ export class FeishuPlatform implements Platform {
         userId: msgData.sender?.sender_id?.open_id || '',
         content,
         messageId: message.message_id,
+        attachments,
       }
 
       await this.handler(platformMsg)
@@ -1465,34 +1482,45 @@ export class FeishuPlatform implements Platform {
     }
   }
 
-  /** 解析消息内容 */
-  private parseContent(content: string, messageType?: string): string {
-    if (messageType !== 'text' && messageType !== 'post') {
-      return ''
-    }
-
+  /** 解析消息内容，返回 { text, imageKey?, fileKey?, fileName? } */
+  private parseContent(content: string, messageType?: string): { text: string; imageKey?: string; fileKey?: string; fileName?: string } | null {
     try {
       const parsed = JSON.parse(content)
 
-      // 文本消息
-      if (typeof parsed.text === 'string') {
-        return parsed.text
+      if (messageType === 'text') {
+        if (typeof parsed.text === 'string') {
+          return { text: parsed.text }
+        }
+        return null
       }
 
-      // 富文本消息
-      if (Array.isArray(parsed.content)) {
-        return parsed.content
-          .flat()
-          .filter((block: { text?: string }) => block?.text)
-          .map((block: { text?: string }) => block.text)
-          .join('')
+      if (messageType === 'post') {
+        if (Array.isArray(parsed.content)) {
+          const text = parsed.content
+            .flat()
+            .filter((block: { text?: string }) => block?.text)
+            .map((block: { text?: string }) => block.text)
+            .join('')
+          return text ? { text } : null
+        }
+        return null
       }
+
+      if (messageType === 'image') {
+        return { text: '', imageKey: parsed.image_key }
+      }
+
+      if (messageType === 'file') {
+        return { text: '', fileKey: parsed.file_key, fileName: parsed.file_name || 'file' }
+      }
+
     } catch {
-      // 如果不是 JSON，直接返回原文
-      return content
+      if (messageType === 'text' || messageType === 'post') {
+        return { text: content }
+      }
     }
 
-    return ''
+    return null
   }
 
   /** 发送消息（飞书统一使用卡片） */
@@ -1550,6 +1578,136 @@ export class FeishuPlatform implements Platform {
       })
     } catch (error) {
       logger.error('Error removing reaction from Feishu message', { messageId, reactionId, error: String(error) })
+    }
+  }
+
+  /** 下载飞书消息资源（图片/文件）并转为 Attachment */
+  private async downloadResource(messageId: string, fileKey: string, type: 'image' | 'file', fileName?: string): Promise<Attachment | null> {
+    try {
+      const res = await this.client.im.messageResource.get({
+        params: { type },
+        path: { message_id: messageId, file_key: fileKey },
+      })
+
+      // 从可读流获取数据
+      const stream = res.getReadableStream() as Readable
+      const chunks: Buffer[] = []
+      for await (const chunk of stream) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+      }
+      const buffer = Buffer.concat(chunks)
+      const base64 = buffer.toString('base64')
+
+      // 根据类型推断 MIME
+      let mimeType = 'application/octet-stream'
+      if (type === 'image') {
+        mimeType = 'image/png' // 飞书图片默认按 PNG 处理
+      } else if (fileName) {
+        const ext = fileName.split('.').pop()?.toLowerCase()
+        const mimeMap: Record<string, string> = {
+          pdf: 'application/pdf',
+          doc: 'application/msword',
+          docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          xls: 'application/vnd.ms-excel',
+          xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          ppt: 'application/vnd.ms-powerpoint',
+          pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+          txt: 'text/plain',
+          csv: 'text/csv',
+          jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp',
+          zip: 'application/zip', rar: 'application/x-rar-compressed',
+        }
+        if (ext && mimeMap[ext]) mimeType = mimeMap[ext]
+      }
+
+      return {
+        type: type === 'image' ? 'image' : (mimeType.startsWith('image/') ? 'image' : 'file'),
+        name: fileName || (type === 'image' ? 'image.png' : 'file'),
+        mimeType,
+        data: base64,
+      }
+    } catch (error) {
+      logger.error('Error downloading Feishu resource', { messageId, fileKey, type, error: String(error) })
+      return null
+    }
+  }
+
+  /** 发送图片 */
+  async sendImage(chatId: string, imageData: Buffer, caption?: string, _filename?: string): Promise<void> {
+    try {
+      // 上传图片获取 image_key
+      const uploadRes = await this.client.im.image.create({
+        data: {
+          image_type: 'message',
+          image: imageData,
+        },
+      })
+      const imageKey = (uploadRes as { image_key?: string })?.image_key
+      if (!imageKey) {
+        logger.error('Failed to upload image to Feishu')
+        return
+      }
+
+      // 发送图片消息
+      await this.client.im.message.create({
+        params: { receive_id_type: 'chat_id' },
+        data: {
+          receive_id: chatId,
+          msg_type: 'image',
+          content: JSON.stringify({ image_key: imageKey }),
+        },
+      })
+
+      // 如果有 caption，追加一条文字消息
+      if (caption) {
+        await this.send(chatId, caption)
+      }
+    } catch (error) {
+      logger.error('Error sending Feishu image', { chatId, error: String(error) })
+    }
+  }
+
+  /** 发送文件 */
+  async sendFile(chatId: string, fileData: Buffer, filename: string, caption?: string): Promise<void> {
+    try {
+      // 推断文件类型
+      const ext = filename.split('.').pop()?.toLowerCase() || ''
+      let fileType: 'pdf' | 'doc' | 'xls' | 'ppt' | 'stream' | 'mp4' | 'opus' = 'stream'
+      if (ext === 'pdf') fileType = 'pdf'
+      else if (ext === 'mp4' || ext === 'avi') fileType = 'mp4'
+      else if (['doc', 'docx'].includes(ext)) fileType = 'doc'
+      else if (['xls', 'xlsx', 'csv'].includes(ext)) fileType = 'xls'
+      else if (['ppt', 'pptx'].includes(ext)) fileType = 'ppt'
+
+      // 上传文件获取 file_key
+      const uploadRes = await this.client.im.file.create({
+        data: {
+          file_type: fileType,
+          file_name: filename,
+          file: fileData,
+        },
+      })
+      const fileKey = (uploadRes as { file_key?: string })?.file_key
+      if (!fileKey) {
+        logger.error('Failed to upload file to Feishu')
+        return
+      }
+
+      // 发送文件消息
+      await this.client.im.message.create({
+        params: { receive_id_type: 'chat_id' },
+        data: {
+          receive_id: chatId,
+          msg_type: 'file',
+          content: JSON.stringify({ file_key: fileKey }),
+        },
+      })
+
+      if (caption) {
+        await this.send(chatId, caption)
+      }
+    } catch (error) {
+      logger.error('Error sending Feishu file', { chatId, error: String(error) })
     }
   }
 

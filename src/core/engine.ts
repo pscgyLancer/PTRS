@@ -1,7 +1,7 @@
 // 消息处理引擎
 
-import { existsSync } from 'fs'
-import { isAbsolute, resolve } from 'path'
+import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, watch, type FSWatcher } from 'fs'
+import { isAbsolute, resolve, join } from 'path'
 import { homedir } from 'os'
 import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, StreamingController, DirCardData, StatusCardData, SessionListCardData, SkillsCardData } from './types.js'
 import { SessionManager } from './session.js'
@@ -31,6 +31,10 @@ export class Engine {
   private activeChats: Set<string>
   private skills: SkillRegistry
   private startTime: Date
+  private outboxDir: string
+  private outboxWatcher?: FSWatcher
+  /** outbox 当前关联的 chatId（最近一次对话的 chat） */
+  private lastChatContext?: { platform: string; chatId: string }
 
   constructor(config: EngineConfig) {
     this.sessions = new SessionManager()
@@ -57,11 +61,20 @@ export class Engine {
 
     this.activeChats = new Set()
     this.startTime = new Date()
+
+    // 初始化 outbox 目录并启动监控
+    this.outboxDir = join(homedir(), '.ai-im-bridge', 'outbox')
+    if (!existsSync(this.outboxDir)) {
+      mkdirSync(this.outboxDir, { recursive: true })
+    }
+    this.startOutboxWatcher()
+
     logger.info('Engine initialized', {
       model: this.currentModel,
       mode: this.currentMode,
       workDir: this.currentWorkDir,
-      project: projectName
+      project: projectName,
+      outboxDir: this.outboxDir,
     })
   }
 
@@ -388,6 +401,8 @@ export class Engine {
 
     // 标记对话开始
     this.activeChats.add(chatKey)
+    // 记录最近的对话上下文（用于 outbox 发送）
+    this.lastChatContext = { platform: msg.platform, chatId: msg.chatId }
 
     try {
       // 如果支持流式发送，初始化流式控制器
@@ -395,7 +410,7 @@ export class Engine {
         streamingController = await platform.sendStreaming(msg.chatId, { parseMode: 'Markdown' })
       }
 
-      // 调用 Agent
+      // 调用 Agent（传递附件）
       const result = await agent.chat(
         msg.content,
         session.agentSessionId,
@@ -411,7 +426,8 @@ export class Engine {
             accumulatedText += event.content
           }
           await this.handleAgentEvent(platform, msg.chatId, event, streamingController, accumulatedText)
-        }
+        },
+        msg.attachments
       )
 
       // 检查是否被用户停止
@@ -735,6 +751,15 @@ export class Engine {
           await platform.send(chatId, getHelpText(), { parseMode: 'Markdown' })
         }
         break
+
+      case 'menu':
+        if (platform.setMenu) {
+          const action = args?.trim() === 'remove' ? 'remove' : 'set'
+          await platform.setMenu(chatId, action)
+        } else {
+          await platform.send(chatId, '当前平台不支持此功能')
+        }
+        break
     }
   }
 
@@ -938,5 +963,97 @@ export class Engine {
 
     logger.info('Working directory changed', { workDir: newDir })
     await platform.send(chatId, `✅ 工作目录已切换为: ${newDir}`)
+  }
+
+  /** 启动 outbox 目录监控 */
+  private startOutboxWatcher(): void {
+    // 先处理启动前已存在的文件
+    this.processOutboxFiles()
+
+    try {
+      this.outboxWatcher = watch(this.outboxDir, (_event, filename) => {
+        if (filename && filename.endsWith('.json')) {
+          // 延迟处理，确保文件写入完成
+          setTimeout(() => this.processOutboxFiles(), 100)
+        }
+      })
+      logger.debug('Outbox watcher started', { dir: this.outboxDir })
+    } catch (error) {
+      logger.error('Failed to start outbox watcher', { error: String(error) })
+    }
+  }
+
+  /** 处理 outbox 目录中的文件 */
+  private processOutboxFiles(): void {
+    try {
+      const files = readdirSync(this.outboxDir).filter(f => f.endsWith('.json')).sort()
+      for (const file of files) {
+        const filePath = join(this.outboxDir, file)
+        try {
+          const content = readFileSync(filePath, 'utf-8')
+          const data = JSON.parse(content) as { image?: string; file?: string; caption?: string }
+
+          this.handleOutboxItem(data).then(() => {
+            try { unlinkSync(filePath) } catch { /* ignore */ }
+          }).catch(error => {
+            logger.error('Failed to process outbox item', { file, error: String(error) })
+            try { unlinkSync(filePath) } catch { /* ignore */ }
+          })
+        } catch (error) {
+          logger.error('Failed to read outbox file', { file, error: String(error) })
+          try { unlinkSync(filePath) } catch { /* ignore */ }
+        }
+      }
+    } catch (error) {
+      logger.error('Failed to read outbox directory', { error: String(error) })
+    }
+  }
+
+  /** 处理单个 outbox 项目 */
+  private async handleOutboxItem(data: { image?: string; file?: string; caption?: string }): Promise<void> {
+    if (!this.lastChatContext) {
+      logger.warn('No chat context for outbox item, skipping')
+      return
+    }
+
+    const { platform: platformName, chatId } = this.lastChatContext
+    const platform = this.platforms.get(platformName)
+    if (!platform) {
+      logger.warn('Platform not found for outbox item', { platform: platformName })
+      return
+    }
+
+    if (data.image) {
+      if (!existsSync(data.image)) {
+        logger.warn('Outbox image file not found', { path: data.image })
+        return
+      }
+      const buffer = readFileSync(data.image)
+      if (platform.sendImage) {
+        const filename = data.image.split(/[\\/]/).pop() || 'image.png'
+        await platform.sendImage(chatId, buffer, data.caption, filename)
+        logger.info('Outbox image sent', { path: data.image, chatId })
+      } else {
+        await platform.send(chatId, `[图片: ${data.image}]${data.caption ? '\n' + data.caption : ''}`)
+      }
+    } else if (data.file) {
+      if (!existsSync(data.file)) {
+        logger.warn('Outbox file not found', { path: data.file })
+        return
+      }
+      const buffer = readFileSync(data.file)
+      const filename = data.file.split(/[\\/]/).pop() || 'file'
+      if (platform.sendFile) {
+        await platform.sendFile(chatId, buffer, filename, data.caption)
+        logger.info('Outbox file sent', { path: data.file, chatId })
+      } else {
+        await platform.send(chatId, `[文件: ${filename}]${data.caption ? '\n' + data.caption : ''}`)
+      }
+    }
+  }
+
+  /** 获取 outbox 目录路径（供外部使用） */
+  getOutboxDir(): string {
+    return this.outboxDir
   }
 }

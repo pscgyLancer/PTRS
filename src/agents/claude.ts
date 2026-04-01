@@ -1,7 +1,9 @@
 // Claude Agent 实现
 
 import { query, listSessions as sdkListSessions } from '@anthropic-ai/claude-agent-sdk'
-import type { Agent, AgentEvent, AgentConfig, AgentSessionInfo } from '../core/types.js'
+import { writeFileSync, mkdirSync, existsSync } from 'fs'
+import { join } from 'path'
+import type { Agent, AgentEvent, AgentConfig, AgentSessionInfo, Attachment } from '../core/types.js'
 import { logger } from '../utils/logger.js'
 
 /** Claude Agent 配置 */
@@ -35,15 +37,20 @@ export class ClaudeAgent implements Agent {
   async chat(
     prompt: string,
     sessionId: string | null,
-    onEvent: (event: AgentEvent) => void
+    onEvent: (event: AgentEvent) => void,
+    attachments?: Attachment[]
   ): Promise<{ sessionId: string; result: string }> {
     let result = ''
     let newSessionId = ''
 
     try {
-      logger.info('Claude query starting', { sessionId, resume: sessionId || 'new', model: this.config.model, cwd: this.config.cwd })
+      logger.info('Claude query starting', { sessionId, resume: sessionId || 'new', model: this.config.model, cwd: this.config.cwd, attachments: attachments?.length || 0 })
+
+      // 构建 prompt：有附件时保存为临时文件，让 Claude Code 用 Read 工具读取
+      const queryPrompt = this.buildPrompt(prompt, attachments)
+
       const q = query({
-        prompt,
+        prompt: queryPrompt,
         options: {
           model: this.config.model,
           cwd: this.config.cwd,
@@ -122,6 +129,42 @@ export class ClaudeAgent implements Agent {
     return ''
   }
 
+  /** 构建 prompt：有附件时保存为临时文件，将文件路径嵌入 prompt 文本 */
+  private buildPrompt(text: string, attachments?: Attachment[]): string {
+    if (!attachments?.length) return text
+
+    // 确保临时目录存在
+    const tempDir = join(this.config.cwd || process.cwd(), '.ai-im-bridge/attachments')
+    if (!existsSync(tempDir)) {
+      mkdirSync(tempDir, { recursive: true })
+    }
+
+    const parts: string[] = []
+
+    for (const att of attachments) {
+      const ts = Date.now()
+      const safeName = att.name.replace(/[^a-zA-Z0-9._-]/g, '_')
+      const filePath = join(tempDir, `${ts}_${safeName}`)
+      const buffer = Buffer.from(att.data, 'base64')
+      writeFileSync(filePath, buffer)
+
+      if (att.type === 'image') {
+        parts.push(`[用户发送了一张图片，已保存到 ${filePath}，请用 Read 工具查看并分析图片内容]`)
+      } else if (att.mimeType === 'application/pdf') {
+        parts.push(`[用户发送了一个 PDF 文件: ${att.name}，已保存到 ${filePath}，请用 Read 工具查看]`)
+      } else {
+        parts.push(`[用户发送了一个文件: ${att.name} (${att.mimeType})，已保存到 ${filePath}]`)
+      }
+      logger.debug('Attachment saved', { path: filePath, type: att.type, size: buffer.length })
+    }
+
+    if (text) {
+      parts.push(text)
+    }
+
+    return parts.join('\n\n')
+  }
+
   /** 清除会话 */
   clearSession(sessionId: string): void {
     this.sessions.delete(sessionId)
@@ -140,6 +183,18 @@ export class ClaudeAgent implements Agent {
   /** 设置权限模式 */
   setPermissionMode(mode: AgentConfig['permissionMode']): void {
     this.config.permissionMode = mode
+  }
+
+  /** 追加系统提示内容 */
+  appendSystemPrompt(text: string): void {
+    const sp = this.config.systemPrompt
+    if (typeof sp === 'object' && sp?.type === 'preset') {
+      sp.append = sp.append ? `${sp.append}\n\n${text}` : text
+    } else if (typeof sp === 'string') {
+      this.config.systemPrompt = `${sp}\n\n${text}`
+    } else {
+      this.config.systemPrompt = { type: 'preset', preset: 'claude_code', append: text }
+    }
   }
 
   /** 列出 Claude Code 历史会话 */

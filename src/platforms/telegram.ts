@@ -1,8 +1,8 @@
 // Telegram 平台实现
 
-import { Bot, Context, BotError, InlineKeyboard, Keyboard } from 'grammy'
+import { Bot, Context, BotError, InlineKeyboard, Keyboard, InputFile } from 'grammy'
 import { HttpsProxyAgent } from 'https-proxy-agent'
-import type { Platform, PlatformMessage, MessageHandler, SendOptions, TelegramConfig, StreamingController, InlineKeyboardRow } from '../core/types.js'
+import type { Platform, PlatformMessage, MessageHandler, SendOptions, TelegramConfig, StreamingController, InlineKeyboardRow, Attachment } from '../core/types.js'
 import { logger } from '../utils/logger.js'
 
 // ============== 帮助菜单类型定义 ==============
@@ -405,6 +405,88 @@ export class TelegramPlatform implements Platform {
       }
     })
 
+    // 处理图片消息
+    this.bot.on('message:photo', async (ctx: Context) => {
+      try {
+        if (!this.handler) return
+        const msg = ctx.message
+        if (!msg?.photo?.length) return
+
+        // 过滤旧消息
+        const age = Date.now() - msg.date * 1000
+        if (age > 60000) return
+
+        logger.info('Photo received', { chatId: msg.chat.id, user: msg.from?.username || msg.from?.id })
+
+        // 取最大尺寸的图片
+        const photo = msg.photo[msg.photo.length - 1]
+        const attachment = await this.downloadFile(photo.file_id, 'photo.jpg', 'image/jpeg')
+        if (!attachment) return
+
+        const platformMsg: PlatformMessage = {
+          platform: this.name,
+          chatId: String(msg.chat.id),
+          userId: String(msg.from?.id || ''),
+          content: msg.caption || '',
+          messageId: String(msg.message_id),
+          attachments: [attachment],
+        }
+
+        if (msg.message_thread_id !== undefined) {
+          platformMsg.chatId = `${msg.chat.id}:${msg.message_thread_id}`
+        }
+
+        this.handler(platformMsg).catch((error) => {
+          logger.error('Error in photo handler', { error: String(error) })
+        })
+      } catch (error) {
+        logger.error('Error handling Telegram photo', { error: String(error) })
+      }
+    })
+
+    // 处理文档/文件消息
+    this.bot.on('message:document', async (ctx: Context) => {
+      try {
+        if (!this.handler) return
+        const msg = ctx.message
+        if (!msg?.document) return
+
+        const age = Date.now() - msg.date * 1000
+        if (age > 60000) return
+
+        logger.info('Document received', { chatId: msg.chat.id, fileName: msg.document.file_name })
+
+        const doc = msg.document
+        const fileName = doc.file_name || 'file'
+        const mimeType = doc.mime_type || 'application/octet-stream'
+
+        // 如果是图片类型的文档，标记为 image
+        const isImage = mimeType.startsWith('image/')
+        const attachment = await this.downloadFile(doc.file_id, fileName, mimeType)
+        if (!attachment) return
+        if (isImage) attachment.type = 'image'
+
+        const platformMsg: PlatformMessage = {
+          platform: this.name,
+          chatId: String(msg.chat.id),
+          userId: String(msg.from?.id || ''),
+          content: msg.caption || '',
+          messageId: String(msg.message_id),
+          attachments: [attachment],
+        }
+
+        if (msg.message_thread_id !== undefined) {
+          platformMsg.chatId = `${msg.chat.id}:${msg.message_thread_id}`
+        }
+
+        this.handler(platformMsg).catch((error) => {
+          logger.error('Error in document handler', { error: String(error) })
+        })
+      } catch (error) {
+        logger.error('Error handling Telegram document', { error: String(error) })
+      }
+    })
+
     // 处理回调查询（Inline Keyboard 按钮点击）
     this.bot.on('callback_query:data', async (ctx: Context) => {
       if (!this.handler || !ctx.callbackQuery) return
@@ -493,14 +575,38 @@ export class TelegramPlatform implements Platform {
     return keyboard
   }
 
-  /** 获取 reply_markup：首次回复某 chat 时附带 menuKeyboard，之后不再重复发送 */
+  /** 获取 reply_markup：仅私聊首次回复时附带 menuKeyboard，群聊不发送（避免引用消息遮挡） */
   private getReplyMarkup(chatId: string, inlineKb?: InlineKeyboard): InlineKeyboard | typeof menuKeyboard | undefined {
     if (inlineKb) return inlineKb
+    // 群聊/超级群组 chatId 为负数，不发送 ReplyKeyboard
+    if (chatId.startsWith('-')) return undefined
     if (!this.menuSentChats.has(chatId)) {
       this.menuSentChats.add(chatId)
       return menuKeyboard
     }
     return undefined
+  }
+
+  /** 设置/移除底部快捷键盘 */
+  async setMenu(chatId: string, action: 'set' | 'remove'): Promise<void> {
+    const { chatId: realChatId, threadId } = this.parseChatId(chatId)
+    try {
+      if (action === 'set') {
+        this.menuSentChats.add(realChatId)
+        await this.bot.api.sendMessage(realChatId, '✅ 快捷菜单已启用', {
+          reply_markup: menuKeyboard,
+          message_thread_id: threadId,
+        })
+      } else {
+        this.menuSentChats.delete(realChatId)
+        await this.bot.api.sendMessage(realChatId, '✅ 快捷菜单已移除', {
+          reply_markup: { remove_keyboard: true },
+          message_thread_id: threadId,
+        })
+      }
+    } catch (error) {
+      logger.error('Error setting menu', { chatId: realChatId, action, error: String(error) })
+    }
   }
 
   /** 发送消息 */
@@ -674,6 +780,74 @@ export class TelegramPlatform implements Platform {
       })
     } catch (error) {
       logger.error('Error sending typing indicator', { chatId: realChatId, error: String(error) })
+    }
+  }
+
+  /** 下载 Telegram 文件并转为 Attachment */
+  private async downloadFile(fileId: string, fileName: string, mimeType: string): Promise<Attachment | null> {
+    try {
+      const file = await this.bot.api.getFile(fileId)
+      if (!file.file_path) {
+        logger.warn('File path not available', { fileId })
+        return null
+      }
+
+      // 构建下载 URL
+      const url = `https://api.telegram.org/file/bot${this.config.token}/${file.file_path}`
+
+      // 使用 bot 的 fetch 配置（可能需要代理）
+      const fetchOptions: RequestInit = {}
+      if (this.config.proxy) {
+        const agent = new HttpsProxyAgent(this.config.proxy)
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        ;(fetchOptions as any).agent = agent
+      }
+
+      const response = await fetch(url, fetchOptions)
+      if (!response.ok) {
+        logger.error('Failed to download file', { fileId, status: response.status })
+        return null
+      }
+
+      const buffer = Buffer.from(await response.arrayBuffer())
+      const base64 = buffer.toString('base64')
+
+      const isImage = mimeType.startsWith('image/')
+      return {
+        type: isImage ? 'image' : 'file',
+        name: fileName,
+        mimeType,
+        data: base64,
+      }
+    } catch (error) {
+      logger.error('Error downloading Telegram file', { fileId, error: String(error) })
+      return null
+    }
+  }
+
+  /** 发送图片 */
+  async sendImage(chatId: string, imageData: Buffer, caption?: string, filename?: string): Promise<void> {
+    const { chatId: realChatId, threadId } = this.parseChatId(chatId)
+    try {
+      await this.bot.api.sendPhoto(realChatId, new InputFile(imageData, filename || 'image.png'), {
+        caption,
+        message_thread_id: threadId,
+      })
+    } catch (error) {
+      logger.error('Error sending Telegram photo', { chatId: realChatId, error: String(error) })
+    }
+  }
+
+  /** 发送文件 */
+  async sendFile(chatId: string, fileData: Buffer, filename: string, caption?: string): Promise<void> {
+    const { chatId: realChatId, threadId } = this.parseChatId(chatId)
+    try {
+      await this.bot.api.sendDocument(realChatId, new InputFile(fileData, filename), {
+        caption,
+        message_thread_id: threadId,
+      })
+    } catch (error) {
+      logger.error('Error sending Telegram document', { chatId: realChatId, error: String(error) })
     }
   }
 
