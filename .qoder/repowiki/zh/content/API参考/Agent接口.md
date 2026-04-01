@@ -241,7 +241,7 @@ Engine 根据事件类型：
 - [src/core/types.ts:3-14](file://src/core/types.ts#L3-L14)
 
 ### 会话管理
-- 会话存储：SessionManager 提供内存+持久化（~/.ai-im-bridge/sessions.json）
+- 会话存储：SessionManager 提供内存+持久化（~/.ptrs/sessions.json）
 - 会话键：platform:chatId
 - 生命周期：
   - getOrCreate：获取或创建会话
@@ -382,7 +382,7 @@ FEI["FeishuPlatform"] --> LARK["@larksuiteoapi/node-sdk"]
   - Markdown 解析失败时自动降级为纯文本
   - 参考：[src/platforms/telegram.ts:450-465](file://src/platforms/telegram.ts#L450-L465)
 - 会话持久化失败
-  - 检查 ~/.ai-im-bridge 目录权限
+  - 检查 ~/.ptrs 目录权限
   - 参考：[src/core/session.ts:65-84](file://src/core/session.ts#L65-L84)
 
 章节来源

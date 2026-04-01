@@ -1,5 +1,5 @@
 {
-  "name": "ai-im-bridge",
+  "name": "ptrs",
   "version": "1.0.0",
   "description": "Bridge Claude Code to Telegram and Feishu",
   "main": "dist/index.js",

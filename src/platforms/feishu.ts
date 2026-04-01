@@ -160,7 +160,7 @@ function buildHelpCardMap(groupKey: string = defaultGroupKey, sessionKey?: strin
     schema: '2.0',
     config: { wide_screen_mode: true },
     header: {
-      title: { tag: 'plain_text', content: '🤖 AI-IM Bridge 帮助中心' },
+      title: { tag: 'plain_text', content: '🤖 PTRS 帮助中心' },
       template: 'blue',
     },
     body: {
@@ -518,7 +518,7 @@ function buildStatusCard(
 
 /** 构建版本卡片 */
 function buildVersionCard(sessionKey?: string): Record<string, unknown> {
-  const content = `**AI-IM Bridge**
+  const content = `**PTRS**
 
 版本：1.0.0
 基于 Claude SDK 构建

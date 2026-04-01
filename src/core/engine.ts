@@ -33,6 +33,8 @@ export class Engine {
   private startTime: Date
   private outboxDir: string
   private outboxWatcher?: FSWatcher
+  /** 正在处理的 outbox 文件（防止 fs.watch 重复触发） */
+  private outboxProcessing = new Set<string>()
   /** outbox 当前关联的 chatId（最近一次对话的 chat） */
   private lastChatContext?: { platform: string; chatId: string }
 
@@ -63,7 +65,7 @@ export class Engine {
     this.startTime = new Date()
 
     // 初始化 outbox 目录并启动监控
-    this.outboxDir = join(homedir(), '.ai-im-bridge', 'outbox')
+    this.outboxDir = join(homedir(), '.ptrs', 'outbox')
     if (!existsSync(this.outboxDir)) {
       mkdirSync(this.outboxDir, { recursive: true })
     }
@@ -988,6 +990,10 @@ export class Engine {
     try {
       const files = readdirSync(this.outboxDir).filter(f => f.endsWith('.json')).sort()
       for (const file of files) {
+        // 跳过正在处理的文件
+        if (this.outboxProcessing.has(file)) continue
+        this.outboxProcessing.add(file)
+
         const filePath = join(this.outboxDir, file)
         try {
           const content = readFileSync(filePath, 'utf-8')
@@ -998,10 +1004,13 @@ export class Engine {
           }).catch(error => {
             logger.error('Failed to process outbox item', { file, error: String(error) })
             try { unlinkSync(filePath) } catch { /* ignore */ }
+          }).finally(() => {
+            this.outboxProcessing.delete(file)
           })
         } catch (error) {
           logger.error('Failed to read outbox file', { file, error: String(error) })
           try { unlinkSync(filePath) } catch { /* ignore */ }
+          this.outboxProcessing.delete(file)
         }
       }
     } catch (error) {

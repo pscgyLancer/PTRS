@@ -645,7 +645,7 @@ export class TelegramPlatform implements Platform {
     const currentGroup = helpMenuGroups.find(g => g.key === normalizedKey) || helpMenuGroups[0]
 
     // 构建帮助文本
-    const header = `🤖 *AI-IM Bridge 帮助中心*\n\n`
+    const header = `🤖 *PTRS 帮助中心*\n\n`
     const groupTitle = `*【${currentGroup.title}】*\n\n`
 
     // 构建命令列表
@@ -704,7 +704,7 @@ export class TelegramPlatform implements Platform {
     } catch (error) {
       logger.error('Error sending help menu', { chatId: realChatId, error: String(error) })
       // 降级：发送纯文本帮助
-      await this.send(chatId, `🤖 *AI-IM Bridge 帮助*\n\n${commandList}`, { parseMode: 'Markdown' })
+      await this.send(chatId, `🤖 *PTRS 帮助*\n\n${commandList}`, { parseMode: 'Markdown' })
     }
   }
 

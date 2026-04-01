@@ -14,7 +14,7 @@ async function main() {
     level: (process.env.CC_LOG_LEVEL as 'debug' | 'info' | 'warn' | 'error') || 'info',
   })
 
-  logger.info('AI IM Bridge starting')
+  logger.info('PTRS starting')
 
   // 加载配置（会自动读取 ~/.claude/settings.json）
   const config = await loadConfig()

@@ -134,7 +134,7 @@ export class ClaudeAgent implements Agent {
     if (!attachments?.length) return text
 
     // 确保临时目录存在
-    const tempDir = join(this.config.cwd || process.cwd(), '.ai-im-bridge/attachments')
+    const tempDir = join(this.config.cwd || process.cwd(), '.ptrs/attachments')
     if (!existsSync(tempDir)) {
       mkdirSync(tempDir, { recursive: true })
     }

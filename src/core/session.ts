@@ -23,7 +23,7 @@ export class SessionManager {
   private saveTimer?: NodeJS.Timeout
 
   constructor(persistDir?: string) {
-    const dir = persistDir || join(homedir(), '.ai-im-bridge')
+    const dir = persistDir || join(homedir(), '.ptrs')
     this.persistPath = join(dir, 'sessions.json')
     this.load()
   }
