@@ -1,8 +1,9 @@
 // 消息处理引擎
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, watch, type FSWatcher } from 'fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, unlinkSync, watch, type FSWatcher } from 'fs'
 import { isAbsolute, resolve, join } from 'path'
 import { homedir } from 'os'
+import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'http'
 import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, StreamingController, DirCardData, StatusCardData, SessionListCardData, SkillsCardData } from './types.js'
 import { SessionManager } from './session.js'
 import { parseCommand, getHelpText } from './command.js'
@@ -15,6 +16,13 @@ export interface EngineConfig {
   appConfig: AppConfig & { projects: { name: string; platform: string; workDir: string }[] }
   agents: Map<string, Agent>
   platforms: Map<string, Platform>
+}
+
+/** CLI send 请求体 */
+export interface SendRequest {
+  message?: string
+  images?: Array<{ data: string; fileName: string; mimeType: string }>
+  files?: Array<{ data: string; fileName: string; mimeType: string }>
 }
 
 /** 消息引擎 */
@@ -37,6 +45,9 @@ export class Engine {
   private outboxProcessing = new Set<string>()
   /** outbox 当前关联的 chatId（最近一次对话的 chat） */
   private lastChatContext?: { platform: string; chatId: string }
+  /** 内嵌 API Server（供 CLI send 使用） */
+  private apiServer?: Server
+  private ptrsDir: string
 
   constructor(config: EngineConfig) {
     this.sessions = new SessionManager()
@@ -74,6 +85,16 @@ export class Engine {
       mkdirSync(this.outboxDir, { recursive: true })
     }
     this.startOutboxWatcher()
+
+    // 初始化 ptrs 目录 & 恢复 lastChatContext
+    this.ptrsDir = join(homedir(), '.ptrs')
+    if (!existsSync(this.ptrsDir)) {
+      mkdirSync(this.ptrsDir, { recursive: true })
+    }
+    this.restoreLastChatContext()
+
+    // 启动内嵌 API Server
+    this.startApiServer()
 
     logger.info('Engine initialized', {
       model: this.currentModel,
@@ -409,6 +430,7 @@ export class Engine {
     this.activeChats.add(chatKey)
     // 记录最近的对话上下文（用于 outbox 发送）
     this.lastChatContext = { platform: msg.platform, chatId: msg.chatId }
+    this.persistLastChatContext()
 
     try {
       // 如果支持流式发送，初始化流式控制器
@@ -1068,5 +1090,122 @@ export class Engine {
   /** 获取 outbox 目录路径（供外部使用） */
   getOutboxDir(): string {
     return this.outboxDir
+  }
+
+  /** 持久化 lastChatContext 到磁盘 */
+  private persistLastChatContext(): void {
+    if (!this.lastChatContext) return
+    try {
+      writeFileSync(join(this.ptrsDir, 'last-chat.json'), JSON.stringify(this.lastChatContext))
+    } catch (e) {
+      logger.error('Failed to persist lastChatContext', { error: String(e) })
+    }
+  }
+
+  /** 从磁盘恢复 lastChatContext */
+  private restoreLastChatContext(): void {
+    const file = join(this.ptrsDir, 'last-chat.json')
+    if (!existsSync(file)) return
+    try {
+      this.lastChatContext = JSON.parse(readFileSync(file, 'utf-8'))
+      logger.info('Restored lastChatContext', this.lastChatContext)
+    } catch {
+      // ignore
+    }
+  }
+
+  /** 启动内嵌 API Server */
+  private startApiServer(): void {
+    this.apiServer = createServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/send') {
+        this.handleSendRequest(req, res)
+      } else {
+        res.writeHead(404)
+        res.end('Not Found')
+      }
+    })
+
+    this.apiServer.listen(0, '127.0.0.1', () => {
+      const addr = this.apiServer!.address()
+      if (addr && typeof addr === 'object') {
+        const port = addr.port
+        const portFile = join(this.ptrsDir, 'api.port')
+        writeFileSync(portFile, String(port))
+        logger.info('API server started', { port })
+      }
+    })
+  }
+
+  /** 处理 POST /send 请求 */
+  private handleSendRequest(req: IncomingMessage, res: ServerResponse): void {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk: Buffer) => chunks.push(chunk))
+    req.on('end', async () => {
+      try {
+        const body: SendRequest = JSON.parse(Buffer.concat(chunks).toString())
+
+        if (!this.lastChatContext) {
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'no active chat' }))
+          return
+        }
+
+        const { platform: platformName, chatId } = this.lastChatContext
+        const platform = this.platforms.get(platformName)
+        if (!platform) {
+          res.writeHead(500, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: `platform ${platformName} not found` }))
+          return
+        }
+
+        // 发送文本
+        if (body.message) {
+          await platform.send(chatId, body.message)
+        }
+
+        // 发送图片
+        if (body.images) {
+          for (const img of body.images) {
+            const buffer = Buffer.from(img.data, 'base64')
+            if (platform.sendImage) {
+              await platform.sendImage(chatId, buffer, undefined, img.fileName)
+            } else {
+              await platform.send(chatId, `[图片: ${img.fileName}]`)
+            }
+          }
+        }
+
+        // 发送文件
+        if (body.files) {
+          for (const f of body.files) {
+            const buffer = Buffer.from(f.data, 'base64')
+            if (platform.sendFile) {
+              await platform.sendFile(chatId, buffer, f.fileName)
+            } else {
+              await platform.send(chatId, `[文件: ${f.fileName}]`)
+            }
+          }
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true }))
+      } catch (e) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: String(e) }))
+      }
+    })
+  }
+
+  /** 关闭 API Server 并清理端口文件 */
+  shutdown(): void {
+    if (this.apiServer) {
+      this.apiServer.close()
+      const portFile = join(this.ptrsDir, 'api.port')
+      try { unlinkSync(portFile) } catch { /* ignore */ }
+      logger.info('API server stopped')
+    }
+    if (this.outboxWatcher) {
+      this.outboxWatcher.close()
+    }
   }
 }

@@ -8,7 +8,7 @@ import { FeishuPlatform } from './platforms/feishu.js'
 import { logger, initLogger } from './utils/logger.js'
 import type { Platform } from './core/types.js'
 
-async function main() {
+export default async function main() {
   // 初始化日志（支持环境变量 CC_LOG_FILE, CC_LOG_LEVEL）
   initLogger({
     level: (process.env.CC_LOG_LEVEL as 'debug' | 'info' | 'warn' | 'error') || 'info',
@@ -95,6 +95,7 @@ async function main() {
   // 优雅关闭
   const shutdown = async () => {
     logger.info('Shutting down...')
+    engine.shutdown()
     for (const [, platform] of platforms) {
       if (platform.stop) await platform.stop()
     }
@@ -106,7 +107,12 @@ async function main() {
   process.on('SIGTERM', shutdown)
 }
 
-main().catch((err) => {
-  logger.error('Fatal error', { error: String(err) })
-  process.exit(1)
-})
+// 直接运行时启动（非 cli.ts import 时）
+const isCli = process.argv[1]?.replace(/\\/g, '/').endsWith('/cli.js')
+  || process.argv[1]?.replace(/\\/g, '/').endsWith('/cli.ts')
+if (!isCli) {
+  main().catch((err) => {
+    logger.error('Fatal error', { error: String(err) })
+    process.exit(1)
+  })
+}

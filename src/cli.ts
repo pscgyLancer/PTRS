@@ -1,0 +1,157 @@
+#!/usr/bin/env node
+
+import { readFileSync, existsSync } from 'fs'
+import { join, extname } from 'path'
+import { homedir } from 'os'
+import { request } from 'http'
+
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg'])
+
+interface SendRequest {
+  message?: string
+  images?: Array<{ data: string; fileName: string; mimeType: string }>
+  files?: Array<{ data: string; fileName: string; mimeType: string }>
+}
+
+function getMimeType(ext: string): string {
+  const map: Record<string, string> = {
+    '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+    '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp',
+    '.svg': 'image/svg+xml', '.pdf': 'application/pdf', '.txt': 'text/plain',
+    '.zip': 'application/zip', '.json': 'application/json',
+  }
+  return map[ext] || 'application/octet-stream'
+}
+
+function printUsage(): void {
+  console.log(`Usage:
+  ptrs [start]                 启动服务
+  ptrs send [options] [message]
+    --image <path>             发送图片（可多次）
+    --file <path>              发送文件（可多次）
+    --stdin                    从 stdin 读取消息`)
+}
+
+async function readStdin(): Promise<string> {
+  const chunks: Buffer[] = []
+  for await (const chunk of process.stdin) {
+    chunks.push(chunk as Buffer)
+  }
+  return Buffer.concat(chunks).toString('utf-8')
+}
+
+function sendHttp(port: number, body: SendRequest): Promise<{ status: number; data: string }> {
+  return new Promise((resolve, reject) => {
+    const payload = JSON.stringify(body)
+    const req = request({
+      hostname: '127.0.0.1', port, path: '/send', method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
+    }, (res) => {
+      const chunks: Buffer[] = []
+      res.on('data', (c: Buffer) => chunks.push(c))
+      res.on('end', () => resolve({ status: res.statusCode || 0, data: Buffer.concat(chunks).toString() }))
+    })
+    req.on('error', reject)
+    req.end(payload)
+  })
+}
+
+function fileToEntry(filePath: string): { data: string; fileName: string; mimeType: string } {
+  if (!existsSync(filePath)) {
+    console.error(`文件不存在: ${filePath}`)
+    process.exit(1)
+  }
+  const data = readFileSync(filePath).toString('base64')
+  const fileName = filePath.replace(/\\/g, '/').split('/').pop() || 'file'
+  const mimeType = getMimeType(extname(filePath).toLowerCase())
+  return { data, fileName, mimeType }
+}
+
+async function handleSend(args: string[]): Promise<void> {
+  // 先检查 help
+  if (args.includes('--help') || args.includes('-h')) {
+    printUsage()
+    process.exit(0)
+  }
+
+  const portFile = join(homedir(), '.ptrs', 'api.port')
+  if (!existsSync(portFile)) {
+    console.error('ptrs is not running')
+    process.exit(1)
+  }
+  const port = parseInt(readFileSync(portFile, 'utf-8').trim(), 10)
+
+  const body: SendRequest = {}
+  const images: SendRequest['images'] = []
+  const files: SendRequest['files'] = []
+  const messageParts: string[] = []
+  let useStdin = false
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]
+    if (arg === '--image' && i + 1 < args.length) {
+      const entry = fileToEntry(args[++i])
+      images.push(entry)
+    } else if (arg === '--file' && i + 1 < args.length) {
+      const entry = fileToEntry(args[++i])
+      // 按扩展名自动分类
+      if (IMAGE_EXTS.has(extname(args[i]).toLowerCase())) {
+        images.push(entry)
+      } else {
+        files.push(entry)
+      }
+    } else if (arg === '--stdin') {
+      useStdin = true
+    } else {
+      messageParts.push(arg)
+    }
+  }
+
+  if (useStdin) {
+    messageParts.push(await readStdin())
+  }
+
+  const message = messageParts.join(' ').trim()
+  if (message) body.message = message
+  if (images.length) body.images = images
+  if (files.length) body.files = files
+
+  if (!body.message && !body.images && !body.files) {
+    console.error('请提供消息内容、图片或文件')
+    process.exit(1)
+  }
+
+  try {
+    const res = await sendHttp(port, body)
+    const json = JSON.parse(res.data)
+    if (res.status === 200 && json.ok) {
+      console.log('已发送')
+    } else {
+      console.error(`发送失败: ${json.error || res.data}`)
+      process.exit(1)
+    }
+  } catch (e) {
+    console.error(`连接失败: ${e}`)
+    process.exit(1)
+  }
+}
+
+async function main(): Promise<void> {
+  const args = process.argv.slice(2)
+  const subcommand = args[0]
+
+  if (subcommand === 'send') {
+    await handleSend(args.slice(1))
+  } else if (subcommand === '--help' || subcommand === '-h') {
+    printUsage()
+  } else {
+    // 无子命令 或 start → 启动服务
+    const { default: startServer } = await import('./index.js')
+    await startServer()
+  }
+}
+
+main().catch((err) => {
+  console.error(err)
+  process.exit(1)
+})
