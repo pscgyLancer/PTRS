@@ -195,8 +195,8 @@ export async function loadConfig(configPath?: string): Promise<AppConfig> {
     applyClaudeCodeEnv(claudeSettings.env)
   }
 
-  // 2. 加载项目配置文件（支持 .json 和 .jsonc）
-  const basePath = configPath || resolve(process.cwd(), 'config')
+  // 2. 加载项目配置文件（从 ~/.ptrs/ 目录加载，支持 .json 和 .jsonc）
+  const basePath = configPath || resolve(homedir(), '.ptrs', 'config')
   const candidates = [`${basePath}.jsonc`, `${basePath}.json`, configPath].filter(Boolean) as string[]
   let projectConfig: Partial<AppConfig> = {}
   let loadedPath = ''

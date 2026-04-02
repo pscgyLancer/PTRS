@@ -6,7 +6,7 @@ import { homedir } from 'os'
 import { logger } from '../utils/logger.js'
 
 /** 配置存储目录 */
-const CONFIG_DIR = join(homedir(), '.cc-connect')
+const CONFIG_DIR = join(homedir(), '.ptrs')
 const HISTORY_FILE = join(CONFIG_DIR, 'dir-history.json')
 
 /** 默认历史记录大小 */

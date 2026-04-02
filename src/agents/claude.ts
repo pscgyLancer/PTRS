@@ -3,6 +3,7 @@
 import { query, listSessions as sdkListSessions } from '@anthropic-ai/claude-agent-sdk'
 import { writeFileSync, mkdirSync, existsSync } from 'fs'
 import { join } from 'path'
+import { homedir } from 'os'
 import type { Agent, AgentEvent, AgentConfig, AgentSessionInfo, Attachment } from '../core/types.js'
 import { logger } from '../utils/logger.js'
 
@@ -134,7 +135,7 @@ export class ClaudeAgent implements Agent {
     if (!attachments?.length) return text
 
     // 确保临时目录存在
-    const tempDir = join(this.config.cwd || process.cwd(), '.ptrs/attachments')
+    const tempDir = join(homedir(), '.ptrs', 'attachments')
     if (!existsSync(tempDir)) {
       mkdirSync(tempDir, { recursive: true })
     }
