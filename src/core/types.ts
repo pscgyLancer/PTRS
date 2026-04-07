@@ -45,15 +45,16 @@ export type PermissionHandler = (
 /** Agent 配置 */
 export interface AgentConfig {
   model?: string
-  permissionMode?: PermissionMode
   systemPrompt?: string | { type: 'preset'; preset: 'claude_code'; append?: string }
   maxTokens?: number
   settingSources?: ('user' | 'project' | 'local')[]
-  /** 权限规则配置 */
+  /** 权限配置（与 Claude Code settings.json 结构完全一致） */
   permissions?: {
     allow?: string[]
     deny?: string[]
     ask?: string[]
+    /** 默认权限模式 */
+    defaultMode?: PermissionMode
   }
   /** 跳过危险模式权限提示 */
   skipDangerousModePermissionPrompt?: boolean
@@ -108,6 +109,8 @@ export interface StreamingController {
   update(text: string): Promise<void>
   /** 追加工具使用通知到卡片（可选，不支持则忽略） */
   appendToolUse?(toolName: string): Promise<void>
+  /** 发送独立消息（用于多段内容分别显示） */
+  sendMessage?(text: string): Promise<void>
   end(): Promise<void>
 }
 

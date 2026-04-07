@@ -286,6 +286,18 @@ class TelegramStreamingController implements StreamingController {
     }
   }
 
+  /** 发送独立消息（不加入 messageIds，不会被删除） */
+  async sendMessage(text: string): Promise<void> {
+    if (this.isEnded || !text) return
+    const chunks = this.splitText(text)
+    for (const chunk of chunks) {
+      await this.bot.api.sendMessage(this.chatId, chunk, {
+        parse_mode: this.parseMode,
+        message_thread_id: this.threadId,
+      })
+    }
+  }
+
   async end(): Promise<void> {
     if (this.isEnded) return
     this.isEnded = true
@@ -297,26 +309,26 @@ class TelegramStreamingController implements StreamingController {
     }
 
     try {
-      // 确保显示完整内容
-      if (this.pendingText !== this.currentText) {
-        await this.flush()
-      }
-
       // 删除流式过程中的消息，然后发送最终结果
       if (this.pendingText) {
-        // 先发送最终结果
-        await this.bot.api.sendMessage(this.chatId, this.pendingText, {
-          parse_mode: this.parseMode,
-          message_thread_id: this.threadId,
-        })
-
-        // 删除所有流式过程中的消息
+        // 先删除所有流式过程中的消息（避免消息跳动）
         for (const msgId of this.messageIds) {
           try {
             await this.bot.api.deleteMessage(this.chatId, msgId)
           } catch {
             // 忽略删除失败（可能消息已被删除或无权删除）
           }
+        }
+        // 清空 messageIds，避免重复删除
+        this.messageIds = []
+
+        // 然后发送最终结果（分段发送）
+        const chunks = this.splitText(this.pendingText)
+        for (const chunk of chunks) {
+          await this.bot.api.sendMessage(this.chatId, chunk, {
+            parse_mode: this.parseMode,
+            message_thread_id: this.threadId,
+          })
         }
       }
     } catch (error) {

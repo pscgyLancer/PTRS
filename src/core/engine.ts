@@ -62,7 +62,7 @@ export class Engine {
     this.agents = config.agents
     this.platforms = config.platforms
     this.appConfig = config.appConfig
-    this.currentMode = config.appConfig.agent.permissionMode || 'acceptEdits'
+    this.currentMode = config.appConfig.agent.permissions?.defaultMode || 'acceptEdits'
     this.currentModel = config.appConfig.agent.model || 'claude-sonnet-4-20250514'
     this.baseWorkDir = config.appConfig.projects[0]?.workDir || process.cwd()
     this.currentWorkDir = this.baseWorkDir
@@ -120,18 +120,17 @@ export class Engine {
     })
   }
 
-  /** 获取 skill 目录（优先从 agent 获取，否则使用默认目录） */
+  /** 获取 skill 目录（从所有 agent 合并） */
   private getSkillDirs(): string[] {
-    const agent = this.agents.get('claude')
-    // 如果 agent 实现了 getSkillDirs，使用 agent 的目录
-    if (agent?.getSkillDirs) {
-      return agent.getSkillDirs(this.currentWorkDir)
+    // 从所有 agent 获取 skill 目录并合并
+    const agentDirs: string[] = []
+    for (const [, agent] of this.agents) {
+      if (agent.getSkillDirs) {
+        agentDirs.push(...agent.getSkillDirs(this.currentWorkDir))
+      }
     }
-    // 默认目录：项目级 + 全局
-    const dirs: string[] = []
-    dirs.push(resolve(this.currentWorkDir, '.claude', 'skills'))
-    dirs.push(resolve(homedir(), '.claude', 'skills'))
-    return dirs
+    // 去重后返回
+    return [...new Set(agentDirs)]
   }
 
   /** 切换工作目录（同步更新 agent cwd 和 skill dirs） */
@@ -148,6 +147,15 @@ export class Engine {
   /** 获取当前项目名称 */
   private getCurrentProject(): string {
     return this.appConfig.projects[0]?.name || 'default'
+  }
+
+  /** 获取默认 Agent（取第一个注册的 Agent） */
+  private getDefaultAgent(): Agent | undefined {
+    // 优先尝试获取名为 'claude' 的 agent（向后兼容）
+    const claudeAgent = this.agents.get('claude')
+    if (claudeAgent) return claudeAgent
+    // 否则返回第一个 agent
+    return this.agents.values().next().value
   }
 
   /** 获取目录卡片数据（实现 CardDataProvider 接口） */
@@ -179,11 +187,11 @@ export class Engine {
 
   /** 获取会话列表卡片数据（实现 CardDataProvider 接口） */
   async getSessionListCardData(chatId: string, page: number = 1): Promise<SessionListCardData> {
-    const agent = this.agents.get('claude')
-    const agentName = agent?.name || 'Claude'
+    const agent = this.getDefaultAgent()
+    const agentName = agent?.name || 'AI'
     const currentSessionId = this.sessions.get('feishu', chatId)?.agentSessionId || null
 
-    // 调用 agent.listSessions() 获取 Claude Code 历史会话
+    // 调用 agent.listSessions() 获取历史会话
     let allSessions: SessionListCardData['sessions'] = []
     if (agent?.listSessions) {
       const raw = await agent.listSessions()
@@ -216,16 +224,18 @@ export class Engine {
   async getSkillsCardData(_chatId: string): Promise<SkillsCardData> {
     const skills = await this.skills.listAll()
 
-    // 按来源目录分组（基于 source 字段）
-    const projectDir = resolve(this.currentWorkDir, '.claude', 'skills')
-    const globalDir = resolve(homedir(), '.claude', 'skills')
+    // 获取 skill 目录（从 agent 获取）
+    const skillDirs = this.getSkillDirs()
+    const projectDir = skillDirs[0] || ''
+    const globalDir = skillDirs[1] || ''
 
     // 使用路径比较过滤（统一小写比较，兼容 Windows）
+    const normalizePath = (p: string) => p.toLowerCase().replace(/\\/g, '/')
     const projectSkills = skills
-      .filter(s => s.source.toLowerCase().startsWith(projectDir.toLowerCase()))
+      .filter(s => projectDir && normalizePath(s.source).startsWith(normalizePath(projectDir)))
       .map(s => ({ name: s.name, description: s.description }))
     const globalSkills = skills
-      .filter(s => s.source.toLowerCase().startsWith(globalDir.toLowerCase()))
+      .filter(s => globalDir && normalizePath(s.source).startsWith(normalizePath(globalDir)))
       .map(s => ({ name: s.name, description: s.description }))
 
     return { builtinTools: [], projectSkills, globalSkills, projectDir, globalDir }
@@ -540,7 +550,7 @@ export class Engine {
     }
 
     // 获取 Agent
-    const agent = this.agents.get('claude')
+    const agent = this.getDefaultAgent()
     if (!agent) {
       logger.error('Agent not initialized')
       await platform.send(msg.chatId, 'Agent 未初始化')
@@ -614,16 +624,16 @@ export class Engine {
       // 更新会话
       this.sessions.setAgentSessionId(msg.platform, msg.chatId, result.sessionId)
 
-      // 发送最终结果（优先使用累积文本）
+      // 发送最终结果并结束流式消息
       const finalText = result.result || accumulatedText
       logger.debug('Agent result', { result: finalText?.slice(0, 100), length: finalText?.length })
-      if (finalText) {
-        if (streamingController) {
-          await streamingController.update(finalText)
-          await streamingController.end()
-        } else {
-          await platform.send(msg.chatId, finalText, { parseMode: 'Markdown' })
-        }
+      if (finalText && streamingController) {
+        // 流式模式：更新最终文本然后结束（end() 会删除进度消息并发送结果）
+        await streamingController.update(finalText)
+        await streamingController.end()
+      } else if (finalText) {
+        // 非流式模式，直接发送结果
+        await platform.send(msg.chatId, finalText, { parseMode: 'Markdown' })
       } else {
         logger.warn('Empty result from agent')
       }
@@ -702,8 +712,19 @@ export class Engine {
         this.sessions.clear(platform.name, chatId)
         this.autoApproveChats.delete(`${platform.name}:${chatId}`)
         logger.info('New session created', { chatId })
+
+        // 构建状态信息
+        const statusLines = [
+          '✅ 新会话已创建',
+          '',
+          `📁 目录: ${this.currentWorkDir}`,
+          `🔧 模式: ${this.currentMode}`,
+          `🤖 模型: ${this.currentModel}`,
+        ]
+        const statusMessage = statusLines.join('\n')
+
         if (args) {
-          await platform.send(chatId, '✅ 新会话已创建，开始处理...')
+          await platform.send(chatId, statusMessage + '\n\n开始处理...')
           // 创建临时消息对象来触发对话
           const tempMsg: PlatformMessage = {
             platform: platform.name,
@@ -713,13 +734,13 @@ export class Engine {
           }
           await this.handleMessage(tempMsg)
         } else {
-          await platform.send(chatId, '✅ 新会话已创建')
+          await platform.send(chatId, statusMessage)
         }
         break
 
       case 'sessions': {
-        // 列出 Claude Code 历史会话（支持分页）
-        const agent2 = this.agents.get('claude')
+        // 列出 Agent 历史会话（支持分页）
+        const agent2 = this.getDefaultAgent()
         if (!agent2?.listSessions) {
           await platform.send(chatId, '📋 当前 Agent 不支持会话列表')
           break
@@ -795,7 +816,7 @@ export class Engine {
       case 'switch':
         // 切换到指定历史会话
         if (args) {
-          const agent3 = this.agents.get('claude')
+          const agent3 = this.getDefaultAgent()
           if (agent3?.listSessions) {
             const sessions = await agent3.listSessions()
             const idx = parseInt(args, 10)
@@ -1005,7 +1026,7 @@ export class Engine {
       case 'switch':
         // 切换到指定会话
         if (args) {
-          const agent3 = this.agents.get('claude')
+          const agent3 = this.getDefaultAgent()
           if (agent3?.listSessions) {
             const sessions = await agent3.listSessions()
             const idx = parseInt(args, 10)
@@ -1024,19 +1045,21 @@ export class Engine {
   private async getSkillsText(): Promise<string> {
     const skills = await this.skills.listAll()
 
-    // 按来源目录分组
-    const projectDir = resolve(this.currentWorkDir, '.claude', 'skills')
-    const globalDir = resolve(homedir(), '.claude', 'skills')
+    // 按来源目录分组 - 使用与 getSkillDirs 相同的逻辑获取目录路径
+    const skillDirs = this.getSkillDirs()
+    const projectDir = skillDirs[0] || ''
+    const globalDir = skillDirs[1] || ''
 
     // 使用路径比较过滤（统一小写比较，兼容 Windows）
-    const projectSkills = skills.filter(s => s.source.toLowerCase().startsWith(projectDir.toLowerCase()))
-    const globalSkills = skills.filter(s => s.source.toLowerCase().startsWith(globalDir.toLowerCase()))
+    const normalizePath = (p: string) => p.toLowerCase().replace(/\\/g, '/')
+    const projectSkills = projectDir ? skills.filter(s => normalizePath(s.source).startsWith(normalizePath(projectDir))) : []
+    const globalSkills = globalDir ? skills.filter(s => normalizePath(s.source).startsWith(normalizePath(globalDir))) : []
 
     let text = `🔧 *可用 Skills*\n`
 
     if (skills.length === 0) {
       text += `\n❌ 未发现任何 Skill\n` +
-        `💡 在 \`.claude/skills/\` 目录下创建 \`SKILL.md\` 文件添加自定义 skills`
+        `💡 请在 Agent 配置的 skills 目录下创建 SKILL.md 文件添加自定义 skills`
     } else {
       text += `\n⚡ *共 ${skills.length} 个 Skills*`
 
@@ -1056,8 +1079,8 @@ export class Engine {
 
       // 未分类的 skills（来自其他目录）
       const otherSkills = skills.filter(s =>
-        !s.source.toLowerCase().startsWith(projectDir.toLowerCase()) &&
-        !s.source.toLowerCase().startsWith(globalDir.toLowerCase())
+        !normalizePath(s.source).startsWith(normalizePath(projectDir)) &&
+        !normalizePath(s.source).startsWith(normalizePath(globalDir))
       )
       if (otherSkills.length > 0) {
         text += `\n📂 *其他*:\n`

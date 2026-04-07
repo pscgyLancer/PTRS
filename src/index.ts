@@ -23,7 +23,7 @@ export default async function main() {
   const agents = new Map()
   const claudeAgent = new ClaudeAgent({
     model: config.agent.model,
-    permissionMode: config.agent.permissionMode,
+    permissions: config.agent.permissions,
     systemPrompt: config.agent.systemPrompt,
     settingSources: config.agent.settingSources,
     cwd: config.projects[0]?.workDir || process.cwd(),
@@ -96,9 +96,13 @@ export default async function main() {
   const shutdown = async () => {
     logger.info('Shutting down...')
     engine.shutdown()
+    const stopPromises: Promise<void>[] = []
     for (const [, platform] of platforms) {
-      if (platform.stop) await platform.stop()
+      if (platform.stop) {
+        stopPromises.push(platform.stop())
+      }
     }
+    await Promise.all(stopPromises)
     logger.close()
     process.exit(0)
   }

@@ -37,7 +37,10 @@ export class SkillRegistry {
       try {
         const entries = await readdir(dir, { withFileTypes: true })
         for (const entry of entries) {
-          if (!entry.isDirectory()) continue
+          // 处理普通目录和软链接目录
+          const isDir = entry.isDirectory()
+          const isSymlink = entry.isSymbolicLink()
+          if (!isDir && !isSymlink) continue
 
           const skillName = entry.name
           const lowerName = skillName.toLowerCase()
@@ -48,7 +51,7 @@ export class SkillRegistry {
           if (skill) {
             seen.add(lowerName)
             result.push(skill)
-            logger.debug('Skill loaded', { name: skillName, source: dir })
+            logger.debug('Skill loaded', { name: skillName, source: dir, isSymlink })
           }
         }
       } catch (err) {

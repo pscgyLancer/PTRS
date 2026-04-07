@@ -23,7 +23,7 @@ export class ClaudeAgent implements Agent {
   constructor(config: ClaudeAgentOptions = {}) {
     this.config = {
       model: config.model || 'claude-sonnet-4-20250514',
-      permissionMode: config.permissionMode || 'acceptEdits',
+      permissions: config.permissions || { defaultMode: 'acceptEdits' },
       systemPrompt: config.systemPrompt || { type: 'preset', preset: 'claude_code' },
       settingSources: config.settingSources || ['project'],
       cwd: config.cwd || process.cwd(),
@@ -31,7 +31,7 @@ export class ClaudeAgent implements Agent {
     }
     logger.info('Claude Agent initialized', {
       model: this.config.model,
-      mode: this.config.permissionMode,
+      mode: this.config.permissions?.defaultMode,
       cwd: this.config.cwd,
     })
   }
@@ -47,16 +47,16 @@ export class ClaudeAgent implements Agent {
     let newSessionId = ''
 
     try {
-      const isBypass = this.config.permissionMode === 'bypassPermissions'
+      const isBypass = this.config.permissions?.defaultMode === 'bypassPermissions'
       const handler = this.permissionHandler
 
-      logger.info('Claude query starting', {
+      logger.debug('Claude query starting', {
         sessionId,
         resume: sessionId || 'new',
         model: this.config.model,
         cwd: this.config.cwd,
         attachments: attachments?.length || 0,
-        permissionMode: this.config.permissionMode,
+        permissionMode: this.config.permissions?.defaultMode,
         isBypass,
         hasHandler: !!handler,
       })
@@ -69,7 +69,7 @@ export class ClaudeAgent implements Agent {
         options: {
           model: this.config.model,
           cwd: this.config.cwd,
-          permissionMode: this.config.permissionMode,
+          permissionMode: this.config.permissions?.defaultMode,
           allowDangerouslySkipPermissions: isBypass || undefined,
           systemPrompt: this.config.systemPrompt,
           settingSources: this.config.settingSources,
@@ -121,6 +121,7 @@ export class ClaudeAgent implements Agent {
 
           case 'result':
             if (msg.subtype === 'success') {
+              // 使用最终结果（如果存在），避免重复累积
               if (msg.result) result = msg.result
               logger.debug('Query result', {
                 turns: msg.num_turns,
@@ -216,9 +217,9 @@ export class ClaudeAgent implements Agent {
   }
 
   /** 设置权限模式 */
-  setPermissionMode(mode: AgentConfig['permissionMode']): void {
-    const oldMode = this.config.permissionMode
-    this.config.permissionMode = mode
+  setPermissionMode(mode: PermissionMode): void {
+    const oldMode = this.config.permissions?.defaultMode
+    this.config.permissions = { ...this.config.permissions, defaultMode: mode }
     logger.info('Permission mode changed', { oldMode, newMode: mode, bypass: mode === 'bypassPermissions' })
   }
 

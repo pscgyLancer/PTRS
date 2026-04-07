@@ -23,7 +23,7 @@ interface ClaudeCodeSettings {
 const defaultConfig: AppConfig = {
   agent: {
     model: 'claude-sonnet-4-6',
-    permissionMode: 'acceptEdits',
+    permissions: { defaultMode: 'acceptEdits' },
     systemPrompt: { type: 'preset', preset: 'claude_code' },
     settingSources: ['user', 'project'],
   },
@@ -110,18 +110,19 @@ function applyClaudeCodeEnv(env?: Record<string, string>): void {
 function extractClaudeCodeConfig(settings: ClaudeCodeSettings): Partial<AppConfig> {
   const config: Partial<AppConfig> = {}
 
-  // 提取权限模式
-  if (settings.permissions?.defaultMode) {
+  // 提取权限模式（优先使用 permissions.defaultMode）
+  const modeSource = settings.permissions?.defaultMode || settings.permissions?.defaultMode
+  if (modeSource) {
     const modeMap: Record<string, PermissionMode> = {
       'default': 'default',
       'acceptEdits': 'acceptEdits',
       'bypassPermissions': 'bypassPermissions',
       'plan': 'plan',
     }
-    const mode = modeMap[settings.permissions.defaultMode]
+    const mode = modeMap[modeSource]
     if (mode) {
-      config.agent = { permissionMode: mode }
-      logger.debug('Extracted permission mode', { mode })
+      config.agent = { permissions: { defaultMode: mode } }
+      logger.debug('Extracted permission mode', { mode, source: 'permissions.defaultMode' })
     }
   }
 
