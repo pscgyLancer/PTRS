@@ -583,6 +583,8 @@ export class Engine {
     let streamingController: StreamingController | null = null
     let accumulatedText = '' // 累积文本
     let costUSD: number | undefined // 成本（美元）
+    let inputTokens: number | undefined // 输入 token 数
+    let outputTokens: number | undefined // 输出 token 数
 
     // 标记对话开始
     this.activeChats.add(chatKey)
@@ -611,9 +613,11 @@ export class Engine {
           if (event.type === 'text' && event.content) {
             accumulatedText += event.content
           }
-          // 捕获成本信息
-          if (event.type === 'done' && event.costUSD !== undefined) {
-            costUSD = event.costUSD
+          // 捕获成本和 token 信息
+          if (event.type === 'done') {
+            if (event.costUSD !== undefined) costUSD = event.costUSD
+            if (event.inputTokens !== undefined) inputTokens = event.inputTokens
+            if (event.outputTokens !== undefined) outputTokens = event.outputTokens
           }
           await this.handleAgentEvent(platform, msg.chatId, event, streamingController, accumulatedText)
         },
@@ -638,7 +642,20 @@ export class Engine {
       logger.debug('Agent result', { result: finalText?.slice(0, 100), length: finalText?.length })
 
       // 构建价格用量信息（显示在消息左下角），为0时不显示
-      const costInfo = costUSD !== undefined && costUSD > 0 ? `\n\n---\n💰 $${costUSD.toFixed(4)}` : ''
+      const hasCost = costUSD !== undefined && costUSD > 0
+      const hasTokens = inputTokens !== undefined || outputTokens !== undefined
+      let costInfo = ''
+      if (hasCost || hasTokens) {
+        const parts: string[] = []
+        if (hasTokens) {
+          const total = (inputTokens || 0) + (outputTokens || 0)
+          parts.push(`📝 ${total.toLocaleString()} tokens`)
+        }
+        if (hasCost) {
+          parts.push(`💰 $${costUSD!.toFixed(4)}`)
+        }
+        costInfo = `\n\n---\n${parts.join(' · ')}`
+      }
 
       if (finalText && streamingController) {
         // 流式模式：更新最终文本然后结束（end() 会删除进度消息并发送结果）
@@ -662,6 +679,8 @@ export class Engine {
         sessionId: result.sessionId,
         duration: `${duration}ms`,
         costUSD,
+        inputTokens,
+        outputTokens,
       })
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error)

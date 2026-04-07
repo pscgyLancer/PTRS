@@ -19,6 +19,10 @@ export interface AgentEvent {
   permissionInputSummary?: string
   /** 成本（美元），仅在 done 事件中返回 */
   costUSD?: number
+  /** Token 使用量（input），仅在 done 事件中返回 */
+  inputTokens?: number
+  /** Token 使用量（output），仅在 done 事件中返回 */
+  outputTokens?: number
 }
 
 /** 权限模式 */

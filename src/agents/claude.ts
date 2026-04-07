@@ -127,15 +127,26 @@ export class ClaudeAgent implements Agent {
               if (msg.result && msg.result.length > 0) {
                 result = msg.result
               }
+              // 提取 token 使用量
+              const inputTokens = msg.usage?.input_tokens || 0
+              const outputTokens = msg.usage?.output_tokens || 0
               logger.debug('Query result', {
                 turns: msg.num_turns,
                 duration: `${msg.duration_ms}ms`,
                 finalResultLength: result.length,
                 stopReason: msg.stop_reason,
                 costUSD: msg.total_cost_usd,
+                inputTokens,
+                outputTokens,
               })
-              // 传递成本信息
-              onEvent({ type: 'done', content: result, costUSD: msg.total_cost_usd })
+              // 传递成本和 token 信息
+              onEvent({
+                type: 'done',
+                content: result,
+                costUSD: msg.total_cost_usd,
+                inputTokens,
+                outputTokens,
+              })
             } else {
               logger.warn('Query ended with error', { subtype: msg.subtype })
               onEvent({ type: 'done', content: result })
