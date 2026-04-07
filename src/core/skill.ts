@@ -48,14 +48,17 @@ export class SkillRegistry {
           if (skill) {
             seen.add(lowerName)
             result.push(skill)
+            logger.debug('Skill loaded', { name: skillName, source: dir })
           }
         }
-      } catch {
+      } catch (err) {
         // 目录不存在或无法读取，跳过
+        logger.debug('Skill directory scan skipped', { dir, error: String(err) })
         continue
       }
     }
 
+    logger.info('Skills scanned', { total: result.length, dirs: this.dirs })
     this.cache = result
     return result
   }

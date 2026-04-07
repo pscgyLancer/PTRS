@@ -37,6 +37,8 @@ export interface Agent {
   clearSession?(sessionId: string): void
   listSessions?(ctx?: unknown): Promise<AgentSessionInfo[]>
   setCwd?(cwd: string): void
+  /** 获取 skill 目录列表（可选，默认使用 .claude/skills） */
+  getSkillDirs?(workDir: string): string[]
 }
 
 /** 附件类型 */

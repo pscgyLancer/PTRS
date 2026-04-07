@@ -216,4 +216,14 @@ export class ClaudeAgent implements Agent {
       return []
     }
   }
+
+  /** 获取 skill 目录列表 */
+  getSkillDirs(workDir: string): string[] {
+    const dirs: string[] = []
+    // 项目级 skills
+    dirs.push(join(workDir, '.claude', 'skills'))
+    // 全局 skills
+    dirs.push(join(homedir(), '.claude', 'skills'))
+    return dirs
+  }
 }
