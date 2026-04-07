@@ -1309,6 +1309,21 @@ export class FeishuPlatform implements Platform {
         return { toast: { type: 'info', content: `导航: ${navCommand}` } }
       }
 
+      // 处理 cmd: 前缀（来自 buildCard 的 inlineKeyboard 转换，如权限按钮）
+      if (actionStr.startsWith('cmd:')) {
+        const callbackData = actionStr.slice(4)
+        logger.info('Card cmd callback', { chatId, userId, callbackData })
+        const platformMsg: PlatformMessage = {
+          platform: this.name,
+          chatId,
+          userId,
+          content: `[callback]${callbackData}`,
+          isCallback: true,
+        }
+        await this.handler(platformMsg)
+        return { toast: { type: 'info', content: '已处理' } }
+      }
+
       // 处理执行命令 (act:) - 执行后返回结果卡片
       if (actionStr.startsWith('act:')) {
         const command = actionStr.slice(4) // 去掉 "act:" 前缀

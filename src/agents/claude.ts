@@ -4,7 +4,7 @@ import { query, listSessions as sdkListSessions } from '@anthropic-ai/claude-age
 import { writeFileSync, mkdirSync, existsSync } from 'fs'
 import { join } from 'path'
 import { homedir } from 'os'
-import type { Agent, AgentEvent, AgentConfig, AgentSessionInfo, Attachment } from '../core/types.js'
+import type { Agent, AgentEvent, AgentConfig, AgentSessionInfo, Attachment, PermissionHandler, PermissionMode } from '../core/types.js'
 import { logger } from '../utils/logger.js'
 
 /** Claude Agent 配置 */
@@ -17,6 +17,8 @@ export class ClaudeAgent implements Agent {
   readonly name = 'claude'
   private config: ClaudeAgentOptions
   private sessions: Map<string, string> = new Map() // agentSessionId -> sessionId
+  private permissionHandler?: PermissionHandler
+  private requestCounter = 0
 
   constructor(config: ClaudeAgentOptions = {}) {
     this.config = {
@@ -50,15 +52,29 @@ export class ClaudeAgent implements Agent {
       // 构建 prompt：有附件时保存为临时文件，让 Claude Code 用 Read 工具读取
       const queryPrompt = this.buildPrompt(prompt, attachments)
 
+      const isBypass = this.config.permissionMode === 'bypassPermissions'
+      const handler = this.permissionHandler
+
       const q = query({
         prompt: queryPrompt,
         options: {
           model: this.config.model,
           cwd: this.config.cwd,
           permissionMode: this.config.permissionMode,
+          allowDangerouslySkipPermissions: isBypass || undefined,
           systemPrompt: this.config.systemPrompt,
           settingSources: this.config.settingSources,
           resume: sessionId || undefined,
+          canUseTool: !isBypass && handler
+            ? async (toolName, input, opts) => {
+                const requestId = `perm-${Date.now()}-${++this.requestCounter}`
+                return handler(toolName, input, {
+                  title: opts.title,
+                  displayName: opts.displayName,
+                  requestId,
+                })
+              }
+            : undefined,
         },
       })
 
@@ -184,6 +200,12 @@ export class ClaudeAgent implements Agent {
   /** 设置权限模式 */
   setPermissionMode(mode: AgentConfig['permissionMode']): void {
     this.config.permissionMode = mode
+    logger.info('Permission mode changed', { mode })
+  }
+
+  /** 设置权限处理回调（由 Engine 注入） */
+  setPermissionHandler(handler: PermissionHandler): void {
+    this.permissionHandler = handler
   }
 
   /** 追加系统提示内容 */

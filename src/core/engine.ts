@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, unlink
 import { isAbsolute, resolve, join } from 'path'
 import { homedir } from 'os'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'http'
-import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, StreamingController, DirCardData, StatusCardData, SessionListCardData, SkillsCardData } from './types.js'
+import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, PermissionResult, StreamingController, DirCardData, StatusCardData, SessionListCardData, SkillsCardData } from './types.js'
 import { SessionManager } from './session.js'
 import { parseCommand, getHelpText } from './command.js'
 import { logger } from '../utils/logger.js'
@@ -48,6 +48,14 @@ export class Engine {
   /** 内嵌 API Server（供 CLI send 使用） */
   private apiServer?: Server
   private ptrsDir: string
+  /** 待处理的权限请求 */
+  private pendingPermissions = new Map<string, {
+    resolve: (result: PermissionResult) => void
+    platform: string
+    chatId: string
+  }>()
+  /** 本次会话自动允许所有权限的 chat（用户点了"允许所有"后记录） */
+  private autoApproveChats = new Set<string>()
 
   constructor(config: EngineConfig) {
     this.sessions = new SessionManager()
@@ -95,6 +103,13 @@ export class Engine {
 
     // 启动内嵌 API Server
     this.startApiServer()
+
+    // 注入权限处理回调到 Agent
+    for (const [, agent] of this.agents) {
+      if (agent.setPermissionHandler) {
+        agent.setPermissionHandler(this.createPermissionHandler())
+      }
+    }
 
     logger.info('Engine initialized', {
       model: this.currentModel,
@@ -210,6 +225,109 @@ export class Engine {
     return { builtinTools, projectSkills, globalSkills, projectDir, globalDir }
   }
 
+  /** 创建权限处理回调（注入到 Agent） */
+  private createPermissionHandler() {
+    return async (
+      toolName: string,
+      input: Record<string, unknown>,
+      options: { title?: string; displayName?: string; requestId: string }
+    ): Promise<PermissionResult> => {
+      if (!this.lastChatContext) {
+        return { behavior: 'deny', message: 'No active chat context' }
+      }
+      const { platform: platformName, chatId } = this.lastChatContext
+      const chatKey = `${platformName}:${chatId}`
+
+      // 如果用户已选择"允许所有"（本次会话），自动通过
+      if (this.autoApproveChats.has(chatKey)) {
+        logger.debug('Auto-approving (session allow-all)', { tool: toolName })
+        return { behavior: 'allow' }
+      }
+
+      const platform = this.platforms.get(platformName)
+      if (!platform) {
+        return { behavior: 'deny', message: 'Platform not found' }
+      }
+
+      const requestId = options.requestId
+      const title = options.title || `Agent 想要使用 ${toolName}`
+      const inputSummary = this.summarizeToolInput(toolName, input)
+
+      // 发送权限请求按钮
+      let text = `⚠️ *权限请求*\n\n${title}`
+      if (inputSummary) {
+        text += `\n\n\`${inputSummary}\``
+      }
+      text += `\n\n回复 允许 / 拒绝 / 允许所有 (本次会话不再提醒) 。`
+
+      const keyboard = [
+        [
+          { text: '允许', callbackData: `perm:allow:${requestId}` },
+          { text: '拒绝', callbackData: `perm:deny:${requestId}` },
+        ],
+        [
+          { text: '允许所有 (本次会话)', callbackData: `perm:allowAll:${requestId}` },
+        ],
+      ]
+
+      await platform.send(chatId, text, { parseMode: 'Markdown', inlineKeyboard: keyboard })
+
+      // 等待用户响应
+      return new Promise<PermissionResult>((resolve) => {
+        this.pendingPermissions.set(requestId, { resolve, platform: platformName, chatId })
+      })
+    }
+  }
+
+  /** 生成工具输入摘要 */
+  private summarizeToolInput(toolName: string, input: Record<string, unknown>): string {
+    switch (toolName) {
+      case 'Read': case 'Edit': case 'Write':
+        return (input.file_path as string) || ''
+      case 'Bash':
+        return (input.command as string) || ''
+      case 'Grep':
+        return (input.pattern as string) || ''
+      case 'Glob':
+        return (input.pattern as string) || (input.glob_pattern as string) || ''
+      default: {
+        try { return JSON.stringify(input).slice(0, 200) } catch { return '' }
+      }
+    }
+  }
+
+  /** 处理权限回调（来自按钮点击） */
+  private handlePermissionCallback(requestId: string, action: string, chatKey: string): boolean {
+    const pending = this.pendingPermissions.get(requestId)
+    if (!pending) return false
+
+    this.pendingPermissions.delete(requestId)
+
+    switch (action) {
+      case 'allow':
+        pending.resolve({ behavior: 'allow' })
+        break
+      case 'deny':
+        pending.resolve({ behavior: 'deny', message: 'User denied this tool use.' })
+        break
+      case 'allowAll':
+        this.autoApproveChats.add(chatKey)
+        pending.resolve({ behavior: 'allow' })
+        // 自动通过所有已挂起的同 chat 的权限请求
+        for (const [id, p] of this.pendingPermissions) {
+          if (`${p.platform}:${p.chatId}` === chatKey) {
+            this.pendingPermissions.delete(id)
+            p.resolve({ behavior: 'allow' })
+          }
+        }
+        logger.info('Auto-approve enabled for session', { chatKey })
+        break
+      default:
+        pending.resolve({ behavior: 'deny', message: 'Unknown action' })
+    }
+    return true
+  }
+
   /** 处理平台消息 */
   async handleMessage(msg: PlatformMessage): Promise<void> {
     try {
@@ -258,6 +376,17 @@ export class Engine {
     if (msg.content.startsWith('[callback]')) {
       const callbackContent = msg.content.replace('[callback]', '').trim()
       logger.info('Callback received', { content: callbackContent })
+
+      // 处理权限回调 (perm:allow:xxx / perm:deny:xxx / perm:allowAll:xxx)
+      if (callbackContent.startsWith('perm:')) {
+        const parts = callbackContent.split(':')
+        const action = parts[1]  // allow / deny / allowAll
+        const requestId = parts.slice(2).join(':')  // request ID
+        const chatKey = `${msg.platform}:${msg.chatId}`
+        if (this.handlePermissionCallback(requestId, action, chatKey)) {
+          return
+        }
+      }
 
       // 处理帮助菜单分组切换 (help:xxx)
       if (callbackContent.startsWith('help:')) {
@@ -557,6 +686,7 @@ export class Engine {
       case 'new':
         // 创建新会话并可选地开始对话
         this.sessions.clear(platform.name, chatId)
+        this.autoApproveChats.delete(`${platform.name}:${chatId}`)
         logger.info('New session created', { chatId })
         if (args) {
           await platform.send(chatId, '✅ 新会话已创建，开始处理...')
@@ -675,6 +805,7 @@ export class Engine {
 
       case 'clear':
         this.sessions.clear(platform.name, chatId)
+        this.autoApproveChats.delete(`${platform.name}:${chatId}`)
         logger.info('Session cleared', { chatId })
         await platform.send(chatId, '✅ 会话已清除')
         break
@@ -682,6 +813,10 @@ export class Engine {
       case 'mode':
         if (args && ['default', 'acceptEdits', 'bypassPermissions', 'plan'].includes(args)) {
           this.currentMode = args as PermissionMode
+          // 同步到 Agent
+          for (const [, agent] of this.agents) {
+            if (agent.setPermissionMode) agent.setPermissionMode(args as PermissionMode)
+          }
           logger.info('Mode changed', { mode: args })
           await platform.send(chatId, `✅ 权限模式已设置为: ${args}`)
         } else {
@@ -816,6 +951,9 @@ export class Engine {
       case 'mode':
         if (args && ['default', 'acceptEdits', 'bypassPermissions', 'plan'].includes(args)) {
           this.currentMode = args as PermissionMode
+          for (const [, agent] of this.agents) {
+            if (agent.setPermissionMode) agent.setPermissionMode(args as PermissionMode)
+          }
           logger.info('Card action: Mode changed', { mode: args })
         }
         break

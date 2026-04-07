@@ -1,7 +1,7 @@
 // 核心类型定义
 
 /** Agent 事件类型 */
-export type AgentEventType = 'text' | 'tool_use' | 'tool_result' | 'error' | 'done'
+export type AgentEventType = 'text' | 'tool_use' | 'tool_result' | 'error' | 'done' | 'permission_request'
 
 /** Agent 事件 */
 export interface AgentEvent {
@@ -11,10 +11,36 @@ export interface AgentEvent {
   toolInput?: unknown
   toolResult?: unknown
   error?: string
+  /** 权限请求 ID（仅 permission_request 事件） */
+  requestId?: string
+  /** 权限请求标题，如 "Agent 想要使用 Bash" */
+  permissionTitle?: string
+  /** 权限请求工具输入摘要 */
+  permissionInputSummary?: string
 }
 
 /** 权限模式 */
 export type PermissionMode = 'default' | 'acceptEdits' | 'bypassPermissions' | 'plan'
+
+/** 权限处理结果 */
+export type PermissionResult = {
+  behavior: 'allow'
+  updatedInput?: Record<string, unknown>
+} | {
+  behavior: 'deny'
+  message: string
+}
+
+/** 权限处理回调 - 返回 Promise，由 Engine 注入 */
+export type PermissionHandler = (
+  toolName: string,
+  input: Record<string, unknown>,
+  options: {
+    title?: string
+    displayName?: string
+    requestId: string
+  }
+) => Promise<PermissionResult>
 
 /** Agent 配置 */
 export interface AgentConfig {
@@ -37,6 +63,9 @@ export interface Agent {
   clearSession?(sessionId: string): void
   listSessions?(ctx?: unknown): Promise<AgentSessionInfo[]>
   setCwd?(cwd: string): void
+  setModel?(model: string): void
+  setPermissionMode?(mode: PermissionMode): void
+  setPermissionHandler?(handler: PermissionHandler): void
 }
 
 /** 附件类型 */
