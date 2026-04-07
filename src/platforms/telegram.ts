@@ -325,10 +325,23 @@ class TelegramStreamingController implements StreamingController {
         // 然后发送最终结果（分段发送）
         const chunks = this.splitText(this.pendingText)
         for (const chunk of chunks) {
-          await this.bot.api.sendMessage(this.chatId, chunk, {
-            parse_mode: this.parseMode,
-            message_thread_id: this.threadId,
-          })
+          try {
+            await this.bot.api.sendMessage(this.chatId, chunk, {
+              parse_mode: this.parseMode,
+              message_thread_id: this.threadId,
+            })
+          } catch (error) {
+            const errStr = String(error)
+            // Markdown 解析失败时，降级为纯文本发送
+            if (errStr.includes("can't parse entities")) {
+              logger.debug('Markdown parse failed, falling back to plain text')
+              await this.bot.api.sendMessage(this.chatId, chunk, {
+                message_thread_id: this.threadId,
+              })
+            } else {
+              throw error
+            }
+          }
         }
       }
     } catch (error) {

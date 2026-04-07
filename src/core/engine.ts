@@ -582,6 +582,7 @@ export class Engine {
     const startTime = Date.now()
     let streamingController: StreamingController | null = null
     let accumulatedText = '' // 累积文本
+    let costUSD: number | undefined // 成本（美元）
 
     // 标记对话开始
     this.activeChats.add(chatKey)
@@ -610,6 +611,10 @@ export class Engine {
           if (event.type === 'text' && event.content) {
             accumulatedText += event.content
           }
+          // 捕获成本信息
+          if (event.type === 'done' && event.costUSD !== undefined) {
+            costUSD = event.costUSD
+          }
           await this.handleAgentEvent(platform, msg.chatId, event, streamingController, accumulatedText)
         },
         msg.attachments
@@ -631,13 +636,17 @@ export class Engine {
       // 发送最终结果并结束流式消息
       const finalText = result.result || accumulatedText
       logger.debug('Agent result', { result: finalText?.slice(0, 100), length: finalText?.length })
+
+      // 构建价格用量信息（显示在消息左下角），为0时不显示
+      const costInfo = costUSD !== undefined && costUSD > 0 ? `\n\n---\n💰 $${costUSD.toFixed(4)}` : ''
+
       if (finalText && streamingController) {
         // 流式模式：更新最终文本然后结束（end() 会删除进度消息并发送结果）
-        await streamingController.update(finalText)
+        await streamingController.update(finalText + costInfo)
         await streamingController.end()
       } else if (finalText) {
         // 非流式模式，直接发送结果
-        await platform.send(msg.chatId, finalText, { parseMode: 'Markdown' })
+        await platform.send(msg.chatId, finalText + costInfo, { parseMode: 'Markdown' })
       } else {
         logger.warn('Empty result from agent')
       }
@@ -651,7 +660,8 @@ export class Engine {
       logger.info('Agent response completed', {
         chatId: msg.chatId,
         sessionId: result.sessionId,
-        duration: `${duration}ms`
+        duration: `${duration}ms`,
+        costUSD,
       })
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error)

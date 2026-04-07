@@ -132,11 +132,14 @@ export class ClaudeAgent implements Agent {
                 duration: `${msg.duration_ms}ms`,
                 finalResultLength: result.length,
                 stopReason: msg.stop_reason,
+                costUSD: msg.total_cost_usd,
               })
+              // 传递成本信息
+              onEvent({ type: 'done', content: result, costUSD: msg.total_cost_usd })
             } else {
               logger.warn('Query ended with error', { subtype: msg.subtype })
+              onEvent({ type: 'done', content: result })
             }
-            onEvent({ type: 'done', content: result })
             break
         }
       }
@@ -167,7 +170,7 @@ export class ClaudeAgent implements Agent {
   private extractText(content: unknown): string {
     if (typeof content === 'string') return content
     if (Array.isArray(content)) {
-      // 首先尝试提取 text 类型的内容
+      // 只提取 text 类型的内容，不提取 thinking（思考过程不发送到 IM）
       const textBlocks = content
         .filter((block): block is { type: 'text'; text: string } =>
           block && typeof block === 'object' && block.type === 'text'
@@ -175,20 +178,7 @@ export class ClaudeAgent implements Agent {
         .map(block => block.text)
         .join('')
 
-      if (textBlocks) return textBlocks
-
-      // 如果没有 text 内容，尝试提取 thinking 类型的内容作为备选
-      const thinkingBlocks = content
-        .filter((block): block is { type: 'thinking'; thinking: string } =>
-          block && typeof block === 'object' && block.type === 'thinking'
-        )
-        .map(block => block.thinking)
-        .join('\n\n')
-
-      if (thinkingBlocks) {
-        logger.debug('Using thinking content as fallback')
-        return `[思考过程]\n${thinkingBlocks}`
-      }
+      return textBlocks
     }
     return ''
   }

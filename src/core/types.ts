@@ -17,6 +17,8 @@ export interface AgentEvent {
   permissionTitle?: string
   /** 权限请求工具输入摘要 */
   permissionInputSummary?: string
+  /** 成本（美元），仅在 done 事件中返回 */
+  costUSD?: number
 }
 
 /** 权限模式 */
