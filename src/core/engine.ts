@@ -493,8 +493,10 @@ export class Engine {
         }
         break
       case 'error':
-        logger.error('Agent event error', { content: event.content })
-        await platform.send(chatId, `❌ 错误: ${event.content || 'unknown'}`)
+        // 错误信息在 error 字段，content 可能为空
+        const errorMsg = (event as { error?: string }).error || event.content || 'unknown'
+        logger.error('Agent event error', { error: errorMsg })
+        await platform.send(chatId, `❌ 错误: ${errorMsg}`)
         break
       case 'done':
         // 最终消息会在 chat 返回后处理

@@ -47,22 +47,22 @@ export class ClaudeAgent implements Agent {
     let newSessionId = ''
 
     try {
-      logger.info('Claude query starting', { sessionId, resume: sessionId || 'new', model: this.config.model, cwd: this.config.cwd, attachments: attachments?.length || 0 })
-
-      // 构建 prompt：有附件时保存为临时文件，让 Claude Code 用 Read 工具读取
-      const queryPrompt = this.buildPrompt(prompt, attachments)
-
       const isBypass = this.config.permissionMode === 'bypassPermissions'
       const handler = this.permissionHandler
 
-      // 调试日志：确认权限模式配置
-      logger.info('Permission config', {
+      logger.info('Claude query starting', {
+        sessionId,
+        resume: sessionId || 'new',
+        model: this.config.model,
+        cwd: this.config.cwd,
+        attachments: attachments?.length || 0,
         permissionMode: this.config.permissionMode,
         isBypass,
         hasHandler: !!handler,
-        allowDangerouslySkipPermissions: isBypass || undefined,
-        cwd: this.config.cwd,
       })
+
+      // 构建 prompt：有附件时保存为临时文件，让 Claude Code 用 Read 工具读取
+      const queryPrompt = this.buildPrompt(prompt, attachments)
 
       const q = query({
         prompt: queryPrompt,
