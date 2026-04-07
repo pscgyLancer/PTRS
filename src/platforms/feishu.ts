@@ -755,14 +755,6 @@ function buildSkillsCard(
 ): Record<string, unknown> {
   const elements: Record<string, unknown>[] = []
 
-  // 内置工具
-  elements.push({
-    tag: 'markdown',
-    content: `**Claude Code 内置工具:**\n${data.builtinTools.map(t => `• ${t}`).join('\n')}`,
-  })
-
-  elements.push({ tag: 'hr' })
-
   // 项目级 skills
   if (data.projectSkills.length > 0) {
     elements.push({
@@ -782,7 +774,7 @@ function buildSkillsCard(
   if (data.projectSkills.length === 0 && data.globalSkills.length === 0) {
     elements.push({
       tag: 'markdown',
-      content: '暂无自定义 Skills\n\n> 💡 在 `.claude/skills/` 目录下创建 SKILL.md 文件添加自定义 skills',
+      content: '暂无 Skills\n\n> 💡 在 `.claude/skills/` 目录下创建 `SKILL.md` 文件添加自定义 skills',
     })
   }
 

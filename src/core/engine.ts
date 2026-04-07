@@ -216,8 +216,6 @@ export class Engine {
   async getSkillsCardData(_chatId: string): Promise<SkillsCardData> {
     const skills = await this.skills.listAll()
 
-    const builtinTools = ['Bash', 'Edit', 'Read', 'Glob', 'Grep', 'LS']
-
     // 按来源目录分组（基于 source 字段）
     const projectDir = resolve(this.currentWorkDir, '.claude', 'skills')
     const globalDir = resolve(homedir(), '.claude', 'skills')
@@ -230,7 +228,7 @@ export class Engine {
       .filter(s => s.source.toLowerCase().startsWith(globalDir.toLowerCase()))
       .map(s => ({ name: s.name, description: s.description }))
 
-    return { builtinTools, projectSkills, globalSkills, projectDir, globalDir }
+    return { builtinTools: [], projectSkills, globalSkills, projectDir, globalDir }
   }
 
   /** 创建权限处理回调（注入到 Agent） */
@@ -1026,28 +1024,17 @@ export class Engine {
     const projectSkills = skills.filter(s => s.source.toLowerCase().startsWith(projectDir.toLowerCase()))
     const globalSkills = skills.filter(s => s.source.toLowerCase().startsWith(globalDir.toLowerCase()))
 
-    let text = `🔧 *可用技能/工具*\n\n`
+    let text = `🔧 *可用 Skills*\n`
 
-    // Claude Code 内置工具
-    text += `📦 *Claude Code 内置工具:*\n` +
-      `• Bash - 执行 shell 命令\n` +
-      `• Edit - 编辑文件\n` +
-      `• Read - 读取文件\n` +
-      `• Glob - 文件搜索\n` +
-      `• Grep - 内容搜索\n` +
-      `• LS - 列出目录\n`
-
-    // 自定义 skills
     if (skills.length === 0) {
-      text += `\n❌ *自定义 Skills:* 无\n` +
-        `💡 在 \`.claude/skills/\` 目录下创建 SKILL.md 文件添加自定义 skills`
+      text += `\n❌ 未发现任何 Skill\n` +
+        `💡 在 \`.claude/skills/\` 目录下创建 \`SKILL.md\` 文件添加自定义 skills`
     } else {
-      text += `\n⚡ *自定义 Skills (${skills.length}个):*`
+      text += `\n⚡ *共 ${skills.length} 个 Skills*`
 
       if (projectSkills.length > 0) {
         text += `\n\n📁 *项目级* \`${this.shortenPath(projectDir)}\`:\n`
         for (const s of projectSkills) {
-          const name = s.displayName || s.name
           text += `  • \`/${s.name}\` — ${s.description}\n`
         }
       }
@@ -1055,7 +1042,6 @@ export class Engine {
       if (globalSkills.length > 0) {
         text += `\n🌐 *全局* \`${this.shortenPath(globalDir)}\`:\n`
         for (const s of globalSkills) {
-          const name = s.displayName || s.name
           text += `  • \`/${s.name}\` — ${s.description}\n`
         }
       }
