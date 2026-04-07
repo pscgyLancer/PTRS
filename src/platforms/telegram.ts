@@ -903,7 +903,7 @@ export class TelegramPlatform implements Platform {
 
   /** 停止平台 */
   async stop(): Promise<void> {
+    logger.info('Telegram bot stopping...')
     await this.bot.stop()
-    logger.info('Telegram bot stopped')
   }
 }
