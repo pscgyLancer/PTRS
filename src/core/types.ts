@@ -49,6 +49,14 @@ export interface AgentConfig {
   systemPrompt?: string | { type: 'preset'; preset: 'claude_code'; append?: string }
   maxTokens?: number
   settingSources?: ('user' | 'project' | 'local')[]
+  /** 权限规则配置 */
+  permissions?: {
+    allow?: string[]
+    deny?: string[]
+    ask?: string[]
+  }
+  /** 跳过危险模式权限提示 */
+  skipDangerousModePermissionPrompt?: boolean
 }
 
 /** Agent 接口 */

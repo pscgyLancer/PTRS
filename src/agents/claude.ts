@@ -55,6 +55,15 @@ export class ClaudeAgent implements Agent {
       const isBypass = this.config.permissionMode === 'bypassPermissions'
       const handler = this.permissionHandler
 
+      // 调试日志：确认权限模式配置
+      logger.info('Permission config', {
+        permissionMode: this.config.permissionMode,
+        isBypass,
+        hasHandler: !!handler,
+        allowDangerouslySkipPermissions: isBypass || undefined,
+        cwd: this.config.cwd,
+      })
+
       const q = query({
         prompt: queryPrompt,
         options: {
@@ -65,8 +74,17 @@ export class ClaudeAgent implements Agent {
           systemPrompt: this.config.systemPrompt,
           settingSources: this.config.settingSources,
           resume: sessionId || undefined,
+          // 传递 settings 以跳过危险模式权限提示对话框（bypassPermissions 模式需要）
+          // 使用配置中的权限规则（来自 ~/.claude/settings.json 或 config.jsonc）
+          settings: isBypass ? {
+            skipDangerousModePermissionPrompt: this.config.skipDangerousModePermissionPrompt ?? true,
+            ...(this.config.permissions ? { permissions: this.config.permissions } : {}),
+          } : undefined,
+          // bypassPermissions 模式下，添加额外的允许访问目录
+          additionalDirectories: isBypass && this.config.cwd ? [this.config.cwd] : undefined,
           canUseTool: !isBypass && handler
             ? async (toolName, input, opts) => {
+                logger.info('canUseTool called', { toolName, isBypass })
                 const requestId = `perm-${Date.now()}-${++this.requestCounter}`
                 return handler(toolName, input, {
                   title: opts.title,
@@ -199,8 +217,9 @@ export class ClaudeAgent implements Agent {
 
   /** 设置权限模式 */
   setPermissionMode(mode: AgentConfig['permissionMode']): void {
+    const oldMode = this.config.permissionMode
     this.config.permissionMode = mode
-    logger.info('Permission mode changed', { mode })
+    logger.info('Permission mode changed', { oldMode, newMode: mode, bypass: mode === 'bypassPermissions' })
   }
 
   /** 设置权限处理回调（由 Engine 注入） */

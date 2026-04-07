@@ -302,12 +302,22 @@ class TelegramStreamingController implements StreamingController {
         await this.flush()
       }
 
-      // 最后更新一次，确保显示完整文本
-      const lastMsgId = this.messageIds[this.messageIds.length - 1]
-      if (lastMsgId) {
-        await this.bot.api.editMessageText(this.chatId, lastMsgId, this.pendingText, {
+      // 删除流式过程中的消息，然后发送最终结果
+      if (this.pendingText) {
+        // 先发送最终结果
+        await this.bot.api.sendMessage(this.chatId, this.pendingText, {
           parse_mode: this.parseMode,
-        }).catch(() => {})
+          message_thread_id: this.threadId,
+        })
+
+        // 删除所有流式过程中的消息
+        for (const msgId of this.messageIds) {
+          try {
+            await this.bot.api.deleteMessage(this.chatId, msgId)
+          } catch {
+            // 忽略删除失败（可能消息已被删除或无权删除）
+          }
+        }
       }
     } catch (error) {
       logger.debug('End streaming failed', { error: String(error) })
@@ -513,6 +523,34 @@ export class TelegramPlatform implements Platform {
       try {
         // 先回答回调，移除加载状态
         await ctx.answerCallbackQuery()
+
+        // 权限按钮特殊处理：编辑原消息显示结果
+        if (data.startsWith('perm:')) {
+          const parts = data.split(':')
+          const action = parts[1]  // allow / deny / allowAll
+
+          // 先执行回调处理
+          await this.handler(platformMsg)
+
+          // 编辑原消息显示结果
+          let resultLabel = ''
+          if (action === 'allow') {
+            resultLabel = '✅ 已允许'
+          } else if (action === 'deny') {
+            resultLabel = '❌ 已拒绝'
+          } else if (action === 'allowAll') {
+            resultLabel = '✅ 本次会话自动允许'
+          }
+
+          const origText = 'text' in msg ? msg.text : '(权限请求)'
+          try {
+            await ctx.editMessageText(origText + '\n\n' + resultLabel, { reply_markup: undefined })
+          } catch {
+            // 忽略编辑失败
+          }
+          return
+        }
+
         await this.handler(platformMsg)
       } catch (error) {
         logger.error('Error handling Telegram callback query', { error: String(error) })

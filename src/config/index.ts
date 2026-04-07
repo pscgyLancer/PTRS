@@ -12,8 +12,10 @@ interface ClaudeCodeSettings {
   permissions?: {
     allow?: string[]
     deny?: string[]
+    ask?: string[]
     defaultMode?: string
   }
+  skipDangerousModePermissionPrompt?: boolean
   [key: string]: unknown
 }
 
@@ -121,6 +123,30 @@ function extractClaudeCodeConfig(settings: ClaudeCodeSettings): Partial<AppConfi
       config.agent = { permissionMode: mode }
       logger.debug('Extracted permission mode', { mode })
     }
+  }
+
+  // 提取权限规则
+  if (settings.permissions?.allow || settings.permissions?.deny || settings.permissions?.ask) {
+    config.agent = {
+      ...config.agent,
+      permissions: {
+        allow: settings.permissions.allow,
+        deny: settings.permissions.deny,
+        ask: settings.permissions.ask,
+      },
+    }
+    logger.debug('Extracted permissions', { permissions: config.agent.permissions })
+  }
+
+  // 提取跳过危险模式权限提示
+  if (settings.skipDangerousModePermissionPrompt !== undefined) {
+    config.agent = {
+      ...config.agent,
+      skipDangerousModePermissionPrompt: settings.skipDangerousModePermissionPrompt,
+    }
+    logger.debug('Extracted skipDangerousModePermissionPrompt', {
+      skip: settings.skipDangerousModePermissionPrompt,
+    })
   }
 
   // 提取模型

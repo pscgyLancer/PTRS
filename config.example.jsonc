@@ -19,6 +19,20 @@
     // 设置来源，决定从哪里加载 Claude Code 设置
     // 可选: user（用户级别）, project（项目级别）, local（本地级别）
     "settingSources": ["project"]
+
+    // 权限规则配置（可选，默认从 ~/.claude/settings.json 读取）
+    // bypassPermissions 模式下需要配置此选项
+    // "permissions": {
+    //   // 允许的操作规则
+    //   "allow": ["Edit", "Write", "Bash"],
+    //   // 拒绝的操作规则
+    //   "deny": [],
+    //   // 需要询问的操作规则
+    //   "ask": []
+    // },
+
+    // 跳过危险模式权限提示（bypassPermissions 模式需要）
+    // "skipDangerousModePermissionPrompt": true
   },
 
   // ==================== 平台配置 ====================

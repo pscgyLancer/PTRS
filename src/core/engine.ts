@@ -238,6 +238,12 @@ export class Engine {
       input: Record<string, unknown>,
       options: { title?: string; displayName?: string; requestId: string }
     ): Promise<PermissionResult> => {
+      // 如果当前模式为 bypassPermissions，自动通过
+      if (this.currentMode === 'bypassPermissions') {
+        logger.debug('Auto-approving (bypassPermissions mode)', { tool: toolName })
+        return { behavior: 'allow' }
+      }
+
       if (!this.lastChatContext) {
         return { behavior: 'deny', message: 'No active chat context' }
       }

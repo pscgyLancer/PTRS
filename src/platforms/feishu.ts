@@ -815,24 +815,28 @@ function buildSkillsCard(
 /** 将 inlineKeyboard 转为飞书卡片 column_set 元素（Schema V2 不支持 action 标签） */
 function buildActions(keyboard: InlineKeyboardRow[], sessionKey?: string): Record<string, unknown>[] {
   return keyboard.map(row => {
-    const columns = row.map(btn => ({
-      tag: 'column',
-      width: 'weighted',
-      weight: 1,
-      vertical_align: 'center',
-      horizontal_align: 'center',
-      elements: [
-        {
-          tag: 'button',
-          text: { tag: 'plain_text', content: btn.text },
-          type: 'default',
-          value: {
-            action: `cmd:${btn.callbackData || btn.text}`,
-            ...(sessionKey ? { session_key: sessionKey } : {}),
+    const columns = row.map(btn => {
+      // 权限按钮（perm: 前缀）保持原样，其他按钮添加 cmd: 前缀
+      const actionPrefix = (btn.callbackData || btn.text).startsWith('perm:') ? '' : 'cmd:'
+      return {
+        tag: 'column',
+        width: 'weighted',
+        weight: 1,
+        vertical_align: 'center',
+        horizontal_align: 'center',
+        elements: [
+          {
+            tag: 'button',
+            text: { tag: 'plain_text', content: btn.text },
+            type: 'default',
+            value: {
+              action: `${actionPrefix}${btn.callbackData || btn.text}`,
+              ...(sessionKey ? { session_key: sessionKey } : {}),
+            },
           },
-        },
-      ],
-    }))
+        ],
+      }
+    })
     return {
       tag: 'column_set',
       flex_mode: 'none',
@@ -1301,7 +1305,54 @@ export class FeishuPlatform implements Platform {
         return { toast: { type: 'info', content: `导航: ${navCommand}` } }
       }
 
-      // 处理 cmd: 前缀（来自 buildCard 的 inlineKeyboard 转换，如权限按钮）
+      // 处理 perm: 前缀（权限按钮，点击后更新卡片显示结果）
+      if (actionStr.startsWith('perm:')) {
+        const callbackData = actionStr
+        logger.info('Feishu permission callback', { chatId, userId, callbackData })
+        
+        // 解析权限操作
+        const parts = callbackData.split(':')
+        const action = parts[1]  // allow / deny / allowAll
+        const requestId = parts.slice(2).join(':')
+        
+        // 发送回调给 Engine 处理
+        const platformMsg: PlatformMessage = {
+          platform: this.name,
+          chatId,
+          userId,
+          content: `[callback]${callbackData}`,
+          isCallback: true,
+        }
+        await this.handler(platformMsg)
+        
+        // 返回更新的卡片显示结果
+        let resultLabel = ''
+        let resultColor = 'green'
+        if (action === 'allow') {
+          resultLabel = '✅ 已允许'
+          resultColor = 'green'
+        } else if (action === 'deny') {
+          resultLabel = '❌ 已拒绝'
+          resultColor = 'red'
+        } else if (action === 'allowAll') {
+          resultLabel = '✅ 本次会话自动允许'
+          resultColor = 'green'
+        }
+        
+        return {
+          toast: { type: 'info', content: resultLabel },
+          card: {
+            type: 'raw',
+            data: buildResultCard(
+              resultLabel,
+              `权限请求已处理：${action === 'allowAll' ? '已开启会话自动允许' : `操作已${action === 'allow' ? '允许' : '拒绝'}`}`,
+              sessionKey
+            ),
+          },
+        }
+      }
+
+      // 处理 cmd: 前缀（来自 buildCard 的 inlineKeyboard 转换）
       if (actionStr.startsWith('cmd:')) {
         const callbackData = actionStr.slice(4)
         logger.info('Card cmd callback', { chatId, userId, callbackData })
