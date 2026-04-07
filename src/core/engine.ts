@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, unlink
 import { isAbsolute, resolve, join } from 'path'
 import { homedir } from 'os'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'http'
-import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, PermissionResult, StreamingController, DirCardData, StatusCardData, SessionListCardData, SkillsCardData } from './types.js'
+import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, PermissionResult, StreamingController, DirCardData, StatusCardData, SessionListCardData, SkillsCardData, AgentEvent } from './types.js'
 import { SessionManager } from './session.js'
 import { parseCommand, getHelpText } from './command.js'
 import { logger } from '../utils/logger.js'
@@ -486,7 +486,7 @@ export class Engine {
   private async handleAgentEvent(
     platform: Platform,
     chatId: string,
-    event: { type: string; content?: string; toolName?: string },
+    event: AgentEvent,
     streamingController: StreamingController | null,
     accumulatedText: string
   ): Promise<void> {
@@ -497,25 +497,137 @@ export class Engine {
           await streamingController.update(accumulatedText)
         }
         break
-      case 'tool_use':
-        logger.debug('Tool use', { tool: event.toolName })
-        // 如果有流式控制器且支持 appendToolUse，整合到卡片中
-        if (streamingController?.appendToolUse) {
-          await streamingController.appendToolUse(event.toolName || 'unknown')
-        } else {
-          await platform.send(chatId, `🔧 使用工具: ${event.toolName || 'unknown'}`)
+
+      case 'thinking':
+        // 思考过程 - 使用可折叠格式发送
+        if (event.content) {
+          logger.debug('Thinking', { preview: event.content.slice(0, 100) })
+          const thinkingMsg = this.formatThinkingMessage(event.content, platform.name)
+          if (platform.sendCollapsible) {
+            await platform.sendCollapsible(chatId, thinkingMsg.title, thinkingMsg.content, { parseMode: 'Markdown' })
+          } else {
+            // 不支持可折叠的平台，直接发送简化版
+            await platform.send(chatId, `💭 *思考中...*\n${event.content.slice(0, 200)}...`, { parseMode: 'Markdown' })
+          }
         }
         break
+
+      case 'tool_use':
+        // 工具调用 - 使用可折叠格式发送
+        logger.debug('Tool use', { tool: event.toolName, input: event.toolInput })
+        const toolMsg = this.formatToolUseMessage(event.toolName || 'unknown', event.toolInput, platform.name)
+        if (platform.sendCollapsible) {
+          await platform.sendCollapsible(chatId, toolMsg.title, toolMsg.content, { parseMode: 'Markdown' })
+        } else {
+          // 不支持可折叠的平台，直接发送
+          await platform.send(chatId, toolMsg.content, { parseMode: 'Markdown' })
+        }
+        break
+
+      case 'tool_result':
+        // 工具结果 - 使用可折叠格式发送
+        if (event.toolResult || event.content) {
+          const result = String(event.toolResult || event.content || '')
+          logger.debug('Tool result', { preview: result.slice(0, 100) })
+          const resultMsg = this.formatToolResultMessage(event.toolName || 'unknown', result, platform.name)
+          if (platform.sendCollapsible) {
+            await platform.sendCollapsible(chatId, resultMsg.title, resultMsg.content, { parseMode: 'Markdown' })
+          } else {
+            await platform.send(chatId, resultMsg.content, { parseMode: 'Markdown' })
+          }
+        }
+        break
+
+      case 'permission_request':
+        // 权限请求 - 必须直接展示，不可折叠
+        logger.info('Permission request', { requestId: event.requestId, tool: event.toolName })
+        // 权限请求已在 createPermissionHandler 中处理
+        break
+
       case 'error':
-        // 错误信息在 error 字段，content 可能为空
-        const errorMsg = (event as { error?: string }).error || event.content || 'unknown'
+        // 错误信息 - 必须直接展示
+        const errorMsg = event.error || event.content || 'unknown'
         logger.error('Agent event error', { error: errorMsg })
         await platform.send(chatId, `❌ 错误: ${errorMsg}`)
         break
+
       case 'done':
         // 最终消息会在 chat 返回后处理
         break
     }
+  }
+
+  /** 格式化思考消息 */
+  private formatThinkingMessage(content: string, platform: string): { title: string; content: string } {
+    const title = '💭 思考过程'
+    if (platform === 'telegram') {
+      // Telegram 使用 HTML 可折叠引用块
+      return {
+        title,
+        content: `<blockquote expandable>${this.escapeHtml(content)}</blockquote>`
+      }
+    }
+    // 其他平台使用 Markdown
+    return {
+      title,
+      content: `**${title}**\n\n${content}`
+    }
+  }
+
+  /** 格式化工具使用消息 */
+  private formatToolUseMessage(toolName: string, toolInput: unknown, platform: string): { title: string; content: string } {
+    const title = `🔧 使用工具: ${toolName}`
+    let inputStr = ''
+    if (toolInput) {
+      if (typeof toolInput === 'string') {
+        inputStr = toolInput
+      } else {
+        inputStr = JSON.stringify(toolInput, null, 2)
+      }
+    }
+
+    if (platform === 'telegram') {
+      // Telegram 使用 HTML 可折叠引用块
+      const content = inputStr
+        ? `<b>${toolName}</b>\n<pre><code>${this.escapeHtml(inputStr)}</code></pre>`
+        : `<b>${toolName}</b>`
+      return { title, content }
+    }
+
+    // 其他平台使用 Markdown
+    const content = inputStr
+      ? `**${toolName}**\n\n\`\`\`\n${inputStr}\n\`\`\``
+      : `**${toolName}**`
+    return { title, content }
+  }
+
+  /** 格式化工具结果消息 */
+  private formatToolResultMessage(toolName: string, result: string, platform: string): { title: string; content: string } {
+    const title = `📤 ${toolName} 结果`
+    const truncated = result.length > 1000 ? result.slice(0, 1000) + '\n... (已截断)' : result
+
+    if (platform === 'telegram') {
+      // Telegram 使用 HTML 可折叠引用块
+      return {
+        title,
+        content: `<blockquote expandable>${this.escapeHtml(truncated)}</blockquote>`
+      }
+    }
+
+    // 其他平台使用 Markdown
+    return {
+      title,
+      content: `**${title}**\n\n\`\`\`\n${truncated}\n\`\`\``
+    }
+  }
+
+  /** HTML 转义 */
+  private escapeHtml(text: string): string {
+    return text
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
   }
 
   /** 处理 Skill 调用 */

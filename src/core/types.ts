@@ -1,7 +1,7 @@
 // 核心类型定义
 
 /** Agent 事件类型 */
-export type AgentEventType = 'text' | 'tool_use' | 'tool_result' | 'error' | 'done' | 'permission_request'
+export type AgentEventType = 'text' | 'thinking' | 'tool_use' | 'tool_result' | 'error' | 'done' | 'permission_request'
 
 /** Agent 事件 */
 export interface AgentEvent {
@@ -127,6 +127,8 @@ export interface Platform {
   send(chatId: string, text: string, options?: SendOptions): Promise<void>
   /** 编辑已有消息（用于 InlineKeyboard 回调翻页等场景） */
   editMessage?(chatId: string, messageId: string, text: string, options?: SendOptions): Promise<void>
+  /** 发送可折叠消息（用于 thinking、tool_use 等辅助信息） */
+  sendCollapsible?(chatId: string, title: string, content: string, options?: SendOptions): Promise<void>
   sendStreaming?(chatId: string, options?: SendOptions): Promise<StreamingController>
   sendHelpCard?(chatId: string, groupKey?: string): Promise<void>
   /** 发送交互式帮助菜单（Telegram 用 InlineKeyboard） */

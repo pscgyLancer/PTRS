@@ -1597,6 +1597,25 @@ export class FeishuPlatform implements Platform {
     }
   }
 
+  /** 发送可折叠消息（使用飞书折叠面板） */
+  async sendCollapsible(chatId: string, title: string, content: string, _options?: SendOptions): Promise<void> {
+    try {
+      const cardContent = buildCollapsibleCard(title, content)
+      await this.client.im.message.create({
+        params: { receive_id_type: 'chat_id' },
+        data: {
+          receive_id: chatId,
+          msg_type: 'interactive',
+          content: cardContent,
+        },
+      })
+    } catch (error) {
+      logger.error('Error sending Feishu collapsible message', { chatId, error: String(error) })
+      // 降级：发送普通消息
+      await this.send(chatId, `${title}\n${content}`, _options)
+    }
+  }
+
   /** 开始流式发送消息 */
   async sendStreaming(chatId: string, _options?: SendOptions): Promise<StreamingController> {
     const controller = new FeishuStreamingController(this.client, chatId)
@@ -1879,4 +1898,31 @@ export class FeishuPlatform implements Platform {
       logger.error('Error sending help card', { chatId, error: String(error) })
     }
   }
+}
+
+/** 构建可折叠卡片（使用飞书折叠面板组件） */
+function buildCollapsibleCard(title: string, content: string): string {
+  const card = {
+    schema: '2.0',
+    config: { wide_screen_mode: true },
+    body: {
+      elements: [
+        {
+          tag: 'collapsible_panel',
+          header: {
+            title: { tag: 'plain_text', content: title },
+            icon: { tag: 'standard_icon', token: 'down-outlined' },
+            icon_position: 'right',
+          },
+          elements: [
+            {
+              tag: 'markdown',
+              content: content,
+            },
+          ],
+        },
+      ],
+    },
+  }
+  return JSON.stringify(card)
 }

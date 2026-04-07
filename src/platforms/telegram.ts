@@ -701,6 +701,34 @@ export class TelegramPlatform implements Platform {
     }
   }
 
+  /** 发送可折叠消息（使用 Telegram 的 expandable blockquote） */
+  async sendCollapsible(chatId: string, title: string, content: string, options?: SendOptions): Promise<void> {
+    const { chatId: realChatId, threadId } = this.parseChatId(chatId)
+    try {
+      // 使用 HTML 格式，包含可折叠引用块
+      const htmlContent = `<b>${this.escapeHtml(title)}</b>\n<blockquote expandable>${content}</blockquote>`
+      const inlineKb = this.buildInlineKeyboard(options?.inlineKeyboard)
+      await this.bot.api.sendMessage(realChatId, htmlContent, {
+        parse_mode: 'HTML',
+        reply_to_message_id: options?.replyTo ? Number(options.replyTo) : undefined,
+        reply_markup: inlineKb,
+        message_thread_id: threadId,
+      })
+    } catch (error) {
+      logger.error('Error sending collapsible Telegram message', { chatId: realChatId, error: String(error) })
+      // 降级：发送普通消息
+      await this.send(chatId, `${title}\n${content}`, options)
+    }
+  }
+
+  /** HTML 转义 */
+  private escapeHtml(text: string): string {
+    return text
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+  }
+
   /** 发送帮助菜单 */
   async sendHelpMenu(chatId: string, groupKey?: string, messageId?: string): Promise<void> {
     const { chatId: realChatId, threadId } = this.parseChatId(chatId)

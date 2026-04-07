@@ -112,7 +112,16 @@ export class ClaudeAgent implements Agent {
           case 'assistant':
             // 助手消息
             if (msg.message?.content) {
-              const text = this.extractText(msg.message.content)
+              const content = msg.message.content
+
+              // 提取 thinking 内容并发送事件
+              const thinkingText = this.extractThinking(content)
+              if (thinkingText) {
+                onEvent({ type: 'thinking', content: thinkingText })
+              }
+
+              // 提取 text 内容
+              const text = this.extractText(content)
               if (text) {
                 result += text
                 onEvent({ type: 'text', content: text })
@@ -175,6 +184,21 @@ export class ClaudeAgent implements Agent {
       onEvent({ type: 'error', error: errMsg })
       throw error
     }
+  }
+
+  /** 从消息内容中提取 thinking 文本 */
+  private extractThinking(content: unknown): string {
+    if (typeof content === 'string') return ''
+    if (Array.isArray(content)) {
+      const thinkingBlocks = content
+        .filter((block): block is { type: 'thinking'; thinking: string } =>
+          block && typeof block === 'object' && block.type === 'thinking'
+        )
+        .map(block => block.thinking)
+        .join('\n\n')
+      return thinkingBlocks
+    }
+    return ''
   }
 
   /** 从消息内容中提取文本 */
