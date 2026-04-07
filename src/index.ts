@@ -1,6 +1,6 @@
 // 主入口
 
-import { loadConfig } from './config/index.js'
+import { loadConfig, ConfigValidationError } from './config/index.js'
 import { Engine } from './core/engine.js'
 import { ClaudeAgent } from './agents/claude.js'
 import { TelegramPlatform } from './platforms/telegram.js'
@@ -116,7 +116,15 @@ const isCli = process.argv[1]?.replace(/\\/g, '/').endsWith('/cli.js')
   || process.argv[1]?.replace(/\\/g, '/').endsWith('/cli.ts')
 if (!isCli) {
   main().catch((err) => {
-    logger.error('Fatal error', { error: String(err) })
+    if (err instanceof ConfigValidationError) {
+      logger.error('配置验证失败，请检查 ~/.ptrs/config.jsonc 文件:')
+      err.issues.forEach((issue, i) => {
+        console.error(`  ${i + 1}. ${issue}`)
+      })
+      console.error('\n提示: 您可以删除配置文件重新生成默认配置，或根据上述错误修改配置')
+    } else {
+      logger.error('Fatal error', { error: String(err) })
+    }
     process.exit(1)
   })
 }

@@ -4,6 +4,7 @@ import { readFileSync, existsSync } from 'fs'
 import { join, extname } from 'path'
 import { homedir } from 'os'
 import { request } from 'http'
+import { ConfigValidationError } from './config/index.js'
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg'])
 
@@ -152,6 +153,14 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error(err)
+  if (err instanceof ConfigValidationError) {
+    console.error('配置验证失败，请检查 ~/.ptrs/config.jsonc 文件:')
+    err.issues.forEach((issue, i) => {
+      console.error(`  ${i + 1}. ${issue}`)
+    })
+    console.error('\n提示: 您可以删除配置文件重新生成默认配置，或根据上述错误修改配置')
+  } else {
+    console.error(err)
+  }
   process.exit(1)
 })
