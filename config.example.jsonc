@@ -78,9 +78,6 @@
   // 定义不同平台对应的工作目录
   "projects": [
     {
-      // 项目名称（标识用）
-      "name": "default",
-
       // 关联的平台: telegram 或 feishu
       "platform": "telegram",
 
@@ -90,7 +87,6 @@
     }
     // 可配置多个项目，关联不同平台
     // {
-    //   "name": "my-project",
     //   "platform": "feishu",
     //   "workDir": "/path/to/project"
     // }

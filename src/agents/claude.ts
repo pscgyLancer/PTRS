@@ -100,6 +100,7 @@ export class ClaudeAgent implements Agent {
       let lastActivity = Date.now()
       for await (const msg of q) {
         lastActivity = Date.now()
+        logger.debug('SDK message', { msg: JSON.stringify(msg) })
         switch (msg.type) {
           case 'system':
             if (msg.subtype === 'init') {
@@ -121,11 +122,16 @@ export class ClaudeAgent implements Agent {
 
           case 'result':
             if (msg.subtype === 'success') {
-              // 使用最终结果（如果存在），避免重复累积
-              if (msg.result) result = msg.result
+              // 使用最终结果（如果存在且非空），避免重复累积
+              // 但如果 msg.result 为空而之前累积的 result 有内容，保留累积的内容
+              if (msg.result && msg.result.length > 0) {
+                result = msg.result
+              }
               logger.debug('Query result', {
                 turns: msg.num_turns,
                 duration: `${msg.duration_ms}ms`,
+                finalResultLength: result.length,
+                stopReason: msg.stop_reason,
               })
             } else {
               logger.warn('Query ended with error', { subtype: msg.subtype })
@@ -139,6 +145,12 @@ export class ClaudeAgent implements Agent {
       if (!newSessionId) {
         newSessionId = sessionId || `session-${Date.now()}`
       }
+
+      logger.debug('Chat completed', {
+        sessionId: newSessionId,
+        resultLength: result.length,
+        resultPreview: result.substring(0, 200),
+      })
 
       return { sessionId: newSessionId, result }
     } catch (error) {
@@ -155,12 +167,28 @@ export class ClaudeAgent implements Agent {
   private extractText(content: unknown): string {
     if (typeof content === 'string') return content
     if (Array.isArray(content)) {
-      return content
+      // 首先尝试提取 text 类型的内容
+      const textBlocks = content
         .filter((block): block is { type: 'text'; text: string } =>
           block && typeof block === 'object' && block.type === 'text'
         )
         .map(block => block.text)
         .join('')
+
+      if (textBlocks) return textBlocks
+
+      // 如果没有 text 内容，尝试提取 thinking 类型的内容作为备选
+      const thinkingBlocks = content
+        .filter((block): block is { type: 'thinking'; thinking: string } =>
+          block && typeof block === 'object' && block.type === 'thinking'
+        )
+        .map(block => block.thinking)
+        .join('\n\n')
+
+      if (thinkingBlocks) {
+        logger.debug('Using thinking content as fallback')
+        return `[思考过程]\n${thinkingBlocks}`
+      }
     }
     return ''
   }

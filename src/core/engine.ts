@@ -13,7 +13,7 @@ import { SkillRegistry, buildSkillInvocationPrompt, type Skill } from './skill.j
 
 /** 引擎配置 */
 export interface EngineConfig {
-  appConfig: AppConfig & { projects: { name: string; platform: string; workDir: string }[] }
+  appConfig: AppConfig & { projects: { platform: string; workDir: string }[] }
   agents: Map<string, Agent>
   platforms: Map<string, Platform>
 }
@@ -68,7 +68,7 @@ export class Engine {
     this.currentWorkDir = this.baseWorkDir
 
     // 初始化目录历史（按项目分组）
-    const projectName = config.appConfig.projects[0]?.name || 'default'
+    const projectName = this.getCurrentProject()
     this.dirHistory = new DirHistory()
     const history = this.dirHistory.list(projectName)
     if (history.length > 0) {
@@ -144,9 +144,14 @@ export class Engine {
     this.skills.setDirs(this.getSkillDirs())
   }
 
-  /** 获取当前项目名称 */
+  /** 获取当前项目名称（从 workDir 提取） */
   private getCurrentProject(): string {
-    return this.appConfig.projects[0]?.name || 'default'
+    const workDir = this.appConfig.projects[0]?.workDir
+    if (!workDir) return 'default'
+    // 提取目录名（处理 /path/to/project 或 . 的情况）
+    const normalized = workDir.replace(/\\/g, '/')
+    const parts = normalized.split('/').filter(p => p && p !== '.')
+    return parts.length > 0 ? parts[parts.length - 1] : 'default'
   }
 
   /** 获取默认 Agent（取第一个注册的 Agent） */
@@ -178,7 +183,6 @@ export class Engine {
       model: this.currentModel,
       mode: this.currentMode,
       workDir: this.currentWorkDir,
-      projectName: this.getCurrentProject(),
       platformNames,
       sessionCount,
       uptime,
@@ -557,8 +561,8 @@ export class Engine {
       return
     }
 
-    // 获取或创建会话
-    const session = this.sessions.getOrCreate(msg.platform, msg.chatId, project.name)
+    // 获取或创建会话（使用 workDir 生成的项目名称）
+    const session = this.sessions.getOrCreate(msg.platform, msg.chatId, this.getCurrentProject())
     logger.debug('Session', {
       chatId: msg.chatId,
       agentSessionId: session.agentSessionId || 'new'

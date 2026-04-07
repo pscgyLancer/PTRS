@@ -182,7 +182,6 @@ export interface FeishuConfig extends PlatformConfigBase {
 
 /** 项目配置 */
 export interface ProjectConfig {
-  name: string
   platform: string
   workDir: string
 }
@@ -228,7 +227,6 @@ export interface StatusCardData {
   model: string
   mode: string
   workDir: string
-  projectName: string
   platformNames: string[]
   sessionCount: number
   uptime: number // 运行时间（秒）

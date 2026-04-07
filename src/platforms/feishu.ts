@@ -459,7 +459,7 @@ function formatUptime(seconds: number): string {
 
 /** 构建状态卡片 */
 function buildStatusCard(
-  data: { model: string; mode: string; workDir: string; projectName: string; platformNames: string[]; sessionCount: number; uptime: number },
+  data: { model: string; mode: string; workDir: string; platformNames: string[]; sessionCount: number; uptime: number },
   sessionKey?: string
 ): Record<string, unknown> {
   const uptimeStr = formatUptime(data.uptime)
@@ -469,7 +469,6 @@ function buildStatusCard(
 **📋 模型**: ${data.model}
 **⚙️ 模式**: ${data.mode}
 **📁 工作目录**: \`${data.workDir}\`
-**📦 项目**: ${data.projectName}
 **🔌 平台**: ${platformsStr}
 **💬 会话数**: ${data.sessionCount}
 **⏱️ 运行时间**: ${uptimeStr}`
