@@ -98,24 +98,6 @@ export class ClaudeAgent implements Agent {
           canUseTool: handler
             ? async (toolName, input, opts) => {
                 logger.info('canUseTool called', { toolName, isBypass })
-                // bypassPermissions 模式下，检查是否是受保护目录
-                if (isBypass) {
-                  const toolInput = input as Record<string, unknown>
-                  const filePath = toolInput?.file_path as string || toolInput?.path as string || ''
-                  // 如果是 .claude/skills/ 目录，需要用户授权
-                  if (filePath.includes('.claude/skills')) {
-                    logger.info('Protected directory access, requesting permission', { filePath })
-                    const requestId = `perm-${Date.now()}-${++this.requestCounter}`
-                    return handler(toolName, input, {
-                      title: opts.title,
-                      displayName: opts.displayName,
-                      requestId,
-                    })
-                  }
-                  // 其他目录自动允许
-                  return { behavior: 'allow' as const }
-                }
-                // 非 bypassPermissions 模式，正常走权限回调
                 const requestId = `perm-${Date.now()}-${++this.requestCounter}`
                 return handler(toolName, input, {
                   title: opts.title,

@@ -730,6 +730,7 @@ export class TelegramPlatform implements Platform {
       // 使用 HTML 格式，包含可折叠引用块（content 需要转义）
       const htmlContent = `<b>${this.escapeHtml(title)}</b>\n<blockquote expandable>${this.escapeHtml(content)}</blockquote>`
       const inlineKb = this.buildInlineKeyboard(options?.inlineKeyboard)
+      logger.debug('Sending collapsible message', { chatId: realChatId, title, contentLength: content.length })
       await this.bot.api.sendMessage(realChatId, htmlContent, {
         parse_mode: 'HTML',
         reply_to_message_id: options?.replyTo ? Number(options?.replyTo) : undefined,
@@ -737,7 +738,7 @@ export class TelegramPlatform implements Platform {
         message_thread_id: threadId,
       })
     } catch (error) {
-      logger.error('Error sending collapsible Telegram message', { chatId: realChatId, error: String(error) })
+      logger.error('Error sending collapsible Telegram message', { chatId: realChatId, title, error: String(error), contentPreview: content.slice(0, 200) })
       // 降级：发送普通消息
       await this.send(chatId, `${title}\n${content}`, options)
     }
@@ -749,6 +750,8 @@ export class TelegramPlatform implements Platform {
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#x27;')
   }
 
   /** 发送帮助菜单 */
