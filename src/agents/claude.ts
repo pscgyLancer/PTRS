@@ -45,6 +45,8 @@ export class ClaudeAgent implements Agent {
   ): Promise<{ sessionId: string; result: string }> {
     let result = ''
     let newSessionId = ''
+    let accumulatedThinking = '' // 累积思考内容
+    let hasSentThinking = false // 是否已发送过 thinking 事件
 
     try {
       const isBypass = this.config.permissions?.defaultMode === 'bypassPermissions'
@@ -114,15 +116,30 @@ export class ClaudeAgent implements Agent {
             if (msg.message?.content) {
               const content = msg.message.content
 
-              // 提取 thinking 内容并发送事件
+              // 提取 thinking 内容并累积
               const thinkingText = this.extractThinking(content)
               if (thinkingText) {
-                onEvent({ type: 'thinking', content: thinkingText })
+                accumulatedThinking += (accumulatedThinking ? '\n\n' : '') + thinkingText
+              }
+
+              // 提取 tool_use 内容并发送事件
+              const toolUses = this.extractToolUses(content)
+              for (const toolUse of toolUses) {
+                onEvent({
+                  type: 'tool_use',
+                  toolName: toolUse.name,
+                  toolInput: toolUse.input,
+                })
               }
 
               // 提取 text 内容
               const text = this.extractText(content)
               if (text) {
+                // 在有 text 内容且累积了 thinking 且未发送过时才发送 thinking
+                if (accumulatedThinking && !hasSentThinking) {
+                  onEvent({ type: 'thinking', content: accumulatedThinking })
+                  hasSentThinking = true
+                }
                 result += text
                 onEvent({ type: 'text', content: text })
               }
@@ -199,6 +216,19 @@ export class ClaudeAgent implements Agent {
       return thinkingBlocks
     }
     return ''
+  }
+
+  /** 从消息内容中提取 tool_use */
+  private extractToolUses(content: unknown): Array<{ name: string; input: unknown }> {
+    if (typeof content === 'string') return []
+    if (Array.isArray(content)) {
+      return content
+        .filter((block): block is { type: 'tool_use'; name: string; input: unknown } =>
+          block && typeof block === 'object' && block.type === 'tool_use'
+        )
+        .map(block => ({ name: block.name, input: block.input }))
+    }
+    return []
   }
 
   /** 从消息内容中提取文本 */
