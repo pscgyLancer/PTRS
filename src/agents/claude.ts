@@ -78,15 +78,44 @@ export class ClaudeAgent implements Agent {
           resume: sessionId || undefined,
           // 传递 settings 以跳过危险模式权限提示对话框（bypassPermissions 模式需要）
           // 使用配置中的权限规则（来自 ~/.claude/settings.json 或 config.jsonc）
+          // 并添加当前工作目录到权限范围
           settings: isBypass ? {
             skipDangerousModePermissionPrompt: this.config.skipDangerousModePermissionPrompt ?? true,
-            ...(this.config.permissions ? { permissions: this.config.permissions } : {}),
+            permissions: {
+              ...(this.config.permissions || {}),
+              // 确保 allow 包含通配符规则，如 Edit(*), Write(*)
+              allow: [
+                ...(this.config.permissions?.allow || []).map((rule: string) => 
+                  rule.includes('(') ? rule : `${rule}(*)`
+                ),
+              ],
+              additionalDirectories: this.config.cwd ? [this.config.cwd] : [],
+            },
           } : undefined,
           // bypassPermissions 模式下，添加额外的允许访问目录
           additionalDirectories: isBypass && this.config.cwd ? [this.config.cwd] : undefined,
-          canUseTool: !isBypass && handler
+          // 始终启用权限回调，用于处理特殊情况（如 .claude/skills/ 目录）
+          canUseTool: handler
             ? async (toolName, input, opts) => {
                 logger.info('canUseTool called', { toolName, isBypass })
+                // bypassPermissions 模式下，检查是否是受保护目录
+                if (isBypass) {
+                  const toolInput = input as Record<string, unknown>
+                  const filePath = toolInput?.file_path as string || toolInput?.path as string || ''
+                  // 如果是 .claude/skills/ 目录，需要用户授权
+                  if (filePath.includes('.claude/skills')) {
+                    logger.info('Protected directory access, requesting permission', { filePath })
+                    const requestId = `perm-${Date.now()}-${++this.requestCounter}`
+                    return handler(toolName, input, {
+                      title: opts.title,
+                      displayName: opts.displayName,
+                      requestId,
+                    })
+                  }
+                  // 其他目录自动允许
+                  return { behavior: 'allow' as const }
+                }
+                // 非 bypassPermissions 模式，正常走权限回调
                 const requestId = `perm-${Date.now()}-${++this.requestCounter}`
                 return handler(toolName, input, {
                   title: opts.title,
@@ -129,6 +158,16 @@ export class ClaudeAgent implements Agent {
                   type: 'tool_use',
                   toolName: toolUse.name,
                   toolInput: toolUse.input,
+                })
+              }
+
+              // 提取 tool_result 内容并发送事件
+              const toolResults = this.extractToolResults(content)
+              for (const toolResult of toolResults) {
+                onEvent({
+                  type: 'tool_result',
+                  toolName: toolResult.name,
+                  toolResult: toolResult.result,
                 })
               }
 
@@ -227,6 +266,23 @@ export class ClaudeAgent implements Agent {
           block && typeof block === 'object' && block.type === 'tool_use'
         )
         .map(block => ({ name: block.name, input: block.input }))
+    }
+    return []
+  }
+
+  /** 从消息内容中提取 tool_result */
+  private extractToolResults(content: unknown): Array<{ name: string; result: string }> {
+    if (typeof content === 'string') return []
+    if (Array.isArray(content)) {
+      return content
+        .filter((block): block is { type: 'tool_result'; tool_use_id?: string; content?: string } =>
+          block && typeof block === 'object' && block.type === 'tool_result'
+        )
+        .map(block => {
+          // 从 tool_use_id 提取工具名称 (格式: "tool_name:index")
+          const toolName = block.tool_use_id?.split(':')[0] || 'unknown'
+          return { name: toolName, result: block.content || '' }
+        })
     }
     return []
   }

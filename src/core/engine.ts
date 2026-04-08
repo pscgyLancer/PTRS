@@ -482,6 +482,9 @@ export class Engine {
     }
   }
 
+  /** 累积的工具使用记录 */
+  private accumulatedToolUses: Array<{ toolName: string; toolInput: unknown; toolResult?: string }> = []
+
   /** 处理 Agent 事件 */
   private async handleAgentEvent(
     platform: Platform,
@@ -499,7 +502,7 @@ export class Engine {
         break
 
       case 'thinking':
-        // 思考过程 - 使用可折叠格式发送
+        // 思考过程 - 立即使用可折叠格式发送
         if (event.content) {
           logger.debug('Thinking', { preview: event.content.slice(0, 100) })
           const thinkingMsg = this.formatThinkingMessage(event.content, platform.name)
@@ -513,59 +516,84 @@ export class Engine {
         break
 
       case 'tool_use':
-        // 工具调用 - 使用可折叠格式发送
+        // 工具调用 - 累积到列表
         logger.debug('Tool use', { tool: event.toolName, input: event.toolInput })
-        const toolMsg = this.formatToolUseMessage(event.toolName || 'unknown', event.toolInput, platform.name)
-        if (platform.sendCollapsible) {
-          await platform.sendCollapsible(chatId, toolMsg.title, toolMsg.content, { parseMode: 'Markdown' })
-        } else {
-          // 不支持可折叠的平台，直接发送
-          await platform.send(chatId, toolMsg.content, { parseMode: 'Markdown' })
+        if (event.toolName) {
+          this.accumulatedToolUses.push({
+            toolName: event.toolName,
+            toolInput: event.toolInput
+          })
         }
         break
 
       case 'tool_result':
-        // 工具结果 - 使用可折叠格式发送
+        // 工具结果 - 关联到对应的 tool_use 并发送合并消息
         if (event.toolResult || event.content) {
           const result = String(event.toolResult || event.content || '')
           logger.debug('Tool result', { preview: result.slice(0, 100) })
-          const resultMsg = this.formatToolResultMessage(event.toolName || 'unknown', result, platform.name)
-          if (platform.sendCollapsible) {
-            await platform.sendCollapsible(chatId, resultMsg.title, resultMsg.content, { parseMode: 'Markdown' })
+          // 找到最后一个没有结果的 tool_use 并添加结果
+          const lastTool = this.accumulatedToolUses[this.accumulatedToolUses.length - 1]
+          if (lastTool && lastTool.toolResult === undefined) {
+            lastTool.toolResult = result
           } else {
-            await platform.send(chatId, resultMsg.content, { parseMode: 'Markdown' })
+            // 如果没有匹配的 tool_use，单独添加结果记录
+            this.accumulatedToolUses.push({
+              toolName: event.toolName || 'unknown',
+              toolInput: null,
+              toolResult: result
+            })
           }
+          // 发送合并的工具消息
+          await this.flushAccumulatedTools(platform, chatId)
         }
         break
 
       case 'permission_request':
-        // 权限请求 - 必须直接展示，不可折叠
+        // 权限请求 - 先发送累积的工具消息，然后处理权限请求
         logger.info('Permission request', { requestId: event.requestId, tool: event.toolName })
+        await this.flushAccumulatedTools(platform, chatId)
         // 权限请求已在 createPermissionHandler 中处理
         break
 
       case 'error':
-        // 错误信息 - 必须直接展示
+        // 错误信息 - 先发送累积的工具消息，然后展示错误
         const errorMsg = event.error || event.content || 'unknown'
         logger.error('Agent event error', { error: errorMsg })
+        await this.flushAccumulatedTools(platform, chatId)
         await platform.send(chatId, `❌ 错误: ${errorMsg}`)
         break
 
       case 'done':
-        // 最终消息会在 chat 返回后处理
+        // 最终消息前发送累积的工具消息
+        await this.flushAccumulatedTools(platform, chatId)
         break
     }
+  }
+
+  /** 发送累积的工具消息并清空 */
+  private async flushAccumulatedTools(platform: Platform, chatId: string): Promise<void> {
+    if (this.accumulatedToolUses.length === 0) {
+      return
+    }
+
+    const toolMsg = this.formatAccumulatedToolMessage(platform.name)
+    if (platform.sendCollapsible) {
+      await platform.sendCollapsible(chatId, toolMsg.title, toolMsg.content, { parseMode: 'Markdown' })
+    } else {
+      // 不支持可折叠的平台，直接发送
+      await platform.send(chatId, toolMsg.content, { parseMode: 'Markdown' })
+    }
+
+    // 清空累积
+    this.accumulatedToolUses = []
   }
 
   /** 格式化思考消息 */
   private formatThinkingMessage(content: string, platform: string): { title: string; content: string } {
     const title = '💭 思考过程'
     if (platform === 'telegram') {
-      // Telegram 使用 HTML 可折叠引用块
-      return {
-        title,
-        content: `<blockquote expandable>${this.escapeHtml(content)}</blockquote>`
-      }
+      // Telegram: 返回纯文本内容（不含 HTML 标签），由 sendCollapsible 包装
+      return { title, content }
     }
     // 其他平台使用 Markdown
     return {
@@ -587,10 +615,10 @@ export class Engine {
     }
 
     if (platform === 'telegram') {
-      // Telegram 使用 HTML 可折叠引用块
+      // Telegram: 返回纯文本内容（不含 HTML 标签），由 sendCollapsible 包装
       const content = inputStr
-        ? `<b>${toolName}</b>\n<pre><code>${this.escapeHtml(inputStr)}</code></pre>`
-        : `<b>${toolName}</b>`
+        ? `${toolName}\n${inputStr}`
+        : toolName
       return { title, content }
     }
 
@@ -607,11 +635,8 @@ export class Engine {
     const truncated = result.length > 1000 ? result.slice(0, 1000) + '\n... (已截断)' : result
 
     if (platform === 'telegram') {
-      // Telegram 使用 HTML 可折叠引用块
-      return {
-        title,
-        content: `<blockquote expandable>${this.escapeHtml(truncated)}</blockquote>`
-      }
+      // Telegram: 返回纯文本内容（不含 HTML 标签），由 sendCollapsible 包装
+      return { title, content: truncated }
     }
 
     // 其他平台使用 Markdown
@@ -619,6 +644,56 @@ export class Engine {
       title,
       content: `**${title}**\n\n\`\`\`\n${truncated}\n\`\`\``
     }
+  }
+
+  /** 格式化累积的工具消息（多条 tool_use 合并） */
+  private formatAccumulatedToolMessage(platform: string): { title: string; content: string } {
+    const count = this.accumulatedToolUses.length
+    const title = `🔧 使用工具 (${count}个)`
+
+    if (platform === 'telegram') {
+      // Telegram: 返回纯文本内容，由 sendCollapsible 包装
+      let content = ''
+      for (const tool of this.accumulatedToolUses) {
+        content += `${tool.toolName}`
+        if (tool.toolInput) {
+          let inputStr = ''
+          if (typeof tool.toolInput === 'string') {
+            inputStr = tool.toolInput
+          } else {
+            inputStr = JSON.stringify(tool.toolInput, null, 2)
+          }
+          content += `\n${inputStr}`
+        }
+        if (tool.toolResult) {
+          const truncated = tool.toolResult.length > 500 ? tool.toolResult.slice(0, 500) + '\n... (已截断)' : tool.toolResult
+          content += `\n📤 结果:\n${truncated}`
+        }
+        content += '\n\n'
+      }
+      return { title, content: content.trim() }
+    }
+
+    // 其他平台使用 Markdown
+    let content = ''
+    for (const tool of this.accumulatedToolUses) {
+      content += `**${tool.toolName}**`
+      if (tool.toolInput) {
+        let inputStr = ''
+        if (typeof tool.toolInput === 'string') {
+          inputStr = tool.toolInput
+        } else {
+          inputStr = JSON.stringify(tool.toolInput, null, 2)
+        }
+        content += `\n\`\`\`\n${inputStr}\n\`\`\``
+      }
+      if (tool.toolResult) {
+        const truncated = tool.toolResult.length > 500 ? tool.toolResult.slice(0, 500) + '\n... (已截断)' : tool.toolResult
+        content += `\n📤 结果:\n\`\`\`\n${truncated}\n\`\`\``
+      }
+      content += '\n\n'
+    }
+    return { title, content: content.trim() }
   }
 
   /** HTML 转义 */
@@ -778,6 +853,14 @@ export class Engine {
         await platform.send(msg.chatId, finalText + costInfo, { parseMode: 'Markdown' })
       } else {
         logger.warn('Empty result from agent')
+        // 空结果也回复给 IM
+        const emptyMsg = '⚠️ Agent 返回了空结果，请稍后重试或换个方式提问'
+        if (streamingController) {
+          await streamingController.update(emptyMsg)
+          await streamingController.end()
+        } else {
+          await platform.send(msg.chatId, emptyMsg)
+        }
       }
 
       // 移除表情反应
@@ -1035,6 +1118,10 @@ export class Engine {
       case 'model':
         if (args) {
           this.currentModel = args
+          // 同步到 Agent
+          for (const [, agent] of this.agents) {
+            if (agent.setModel) agent.setModel(args)
+          }
           logger.info('Model changed', { model: args })
           await platform.send(chatId, `✅ 模型已设置为: ${args}`)
         } else {
@@ -1141,6 +1228,10 @@ export class Engine {
       case 'model':
         if (args) {
           this.currentModel = args
+          // 同步到 Agent
+          for (const [, agent] of this.agents) {
+            if (agent.setModel) agent.setModel(args)
+          }
           logger.info('Card action: Model changed', { model: args })
         }
         break

@@ -225,9 +225,20 @@ class TelegramStreamingController implements StreamingController {
       displayText = displayText.slice(0, TG_LIMITS.MAX_EDIT_LENGTH - 10) + '…'
     }
 
-    await this.bot.api.editMessageText(this.chatId, lastMsgId, displayText, {
-      parse_mode: this.parseMode,
-    })
+    try {
+      await this.bot.api.editMessageText(this.chatId, lastMsgId, displayText, {
+        parse_mode: this.parseMode,
+      })
+    } catch (error) {
+      const errStr = String(error)
+      // Markdown 解析失败时，降级为纯文本
+      if (errStr.includes("can't parse entities")) {
+        logger.debug('Markdown parse failed in editMessageText, falling back to plain text')
+        await this.bot.api.editMessageText(this.chatId, lastMsgId, displayText)
+      } else {
+        throw error
+      }
+    }
   }
 
   /** 分割长文本并发送多条消息 */
@@ -236,9 +247,20 @@ class TelegramStreamingController implements StreamingController {
 
     // 更新已有消息
     for (let i = 0; i < this.messageIds.length && i < chunks.length; i++) {
-      await this.bot.api.editMessageText(this.chatId, this.messageIds[i], chunks[i], {
-        parse_mode: this.parseMode,
-      })
+      try {
+        await this.bot.api.editMessageText(this.chatId, this.messageIds[i], chunks[i], {
+          parse_mode: this.parseMode,
+        })
+      } catch (error) {
+        const errStr = String(error)
+        // Markdown 解析失败时，降级为纯文本
+        if (errStr.includes("can't parse entities")) {
+          logger.debug('Markdown parse failed in splitAndSend, falling back to plain text')
+          await this.bot.api.editMessageText(this.chatId, this.messageIds[i], chunks[i])
+        } else {
+          throw error
+        }
+      }
     }
 
     // 发送新消息
@@ -705,12 +727,12 @@ export class TelegramPlatform implements Platform {
   async sendCollapsible(chatId: string, title: string, content: string, options?: SendOptions): Promise<void> {
     const { chatId: realChatId, threadId } = this.parseChatId(chatId)
     try {
-      // 使用 HTML 格式，包含可折叠引用块
-      const htmlContent = `<b>${this.escapeHtml(title)}</b>\n<blockquote expandable>${content}</blockquote>`
+      // 使用 HTML 格式，包含可折叠引用块（content 需要转义）
+      const htmlContent = `<b>${this.escapeHtml(title)}</b>\n<blockquote expandable>${this.escapeHtml(content)}</blockquote>`
       const inlineKb = this.buildInlineKeyboard(options?.inlineKeyboard)
       await this.bot.api.sendMessage(realChatId, htmlContent, {
         parse_mode: 'HTML',
-        reply_to_message_id: options?.replyTo ? Number(options.replyTo) : undefined,
+        reply_to_message_id: options?.replyTo ? Number(options?.replyTo) : undefined,
         reply_markup: inlineKb,
         message_thread_id: threadId,
       })
