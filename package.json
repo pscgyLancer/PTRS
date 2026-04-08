@@ -6,6 +6,10 @@
   "bin": {
     "ptrs": "dist/cli.js"
   },
+  "files": [
+    "dist",
+    "config.example.jsonc"
+  ],
   "type": "module",
   "scripts": {
     "build": "tsc",

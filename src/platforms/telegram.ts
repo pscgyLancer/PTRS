@@ -694,53 +694,70 @@ export class TelegramPlatform implements Platform {
     }
   }
 
-  /** 发送消息 */
-  async send(chatId: string, text: string, options?: SendOptions): Promise<void> {
+  /** 发送消息，返回 messageId */
+  async send(chatId: string, text: string, options?: SendOptions): Promise<string> {
     const { chatId: realChatId, threadId } = this.parseChatId(chatId)
     try {
       const inlineKb = this.buildInlineKeyboard(options?.inlineKeyboard)
-      await this.bot.api.sendMessage(realChatId, text, {
+      const result = await this.bot.api.sendMessage(realChatId, text, {
         parse_mode: options?.parseMode === 'text' ? undefined : options?.parseMode,
         reply_to_message_id: options?.replyTo ? Number(options.replyTo) : undefined,
         reply_markup: this.getReplyMarkup(realChatId, inlineKb),
         message_thread_id: threadId,
       })
+      return String(result.message_id)
     } catch (error) {
       logger.error('Error sending Telegram message', { chatId: realChatId, error: String(error) })
       // 如果 Markdown 解析失败，尝试发送纯文本
       if (options?.parseMode === 'Markdown') {
         try {
           const inlineKb = this.buildInlineKeyboard(options?.inlineKeyboard)
-          await this.bot.api.sendMessage(realChatId, text, {
+          const result = await this.bot.api.sendMessage(realChatId, text, {
             parse_mode: undefined,
             reply_markup: this.getReplyMarkup(realChatId, inlineKb),
             message_thread_id: threadId,
           })
+          return String(result.message_id)
         } catch {
           // 忽略
         }
       }
+      return ''
     }
   }
 
-  /** 发送可折叠消息（使用 Telegram 的 expandable blockquote） */
-  async sendCollapsible(chatId: string, title: string, content: string, options?: SendOptions): Promise<void> {
+  /** 发送可折叠消息（使用 Telegram 的 expandable blockquote），返回 messageId */
+  async sendCollapsible(chatId: string, title: string, content: string, options?: SendOptions): Promise<string> {
     const { chatId: realChatId, threadId } = this.parseChatId(chatId)
     try {
       // 使用 HTML 格式，包含可折叠引用块（content 需要转义）
       const htmlContent = `<b>${this.escapeHtml(title)}</b>\n<blockquote expandable>${this.escapeHtml(content)}</blockquote>`
       const inlineKb = this.buildInlineKeyboard(options?.inlineKeyboard)
       logger.debug('Sending collapsible message', { chatId: realChatId, title, contentLength: content.length })
-      await this.bot.api.sendMessage(realChatId, htmlContent, {
+      const result = await this.bot.api.sendMessage(realChatId, htmlContent, {
         parse_mode: 'HTML',
         reply_to_message_id: options?.replyTo ? Number(options?.replyTo) : undefined,
         reply_markup: inlineKb,
         message_thread_id: threadId,
       })
+      return String(result.message_id)
     } catch (error) {
       logger.error('Error sending collapsible Telegram message', { chatId: realChatId, title, error: String(error), contentPreview: content.slice(0, 200) })
       // 降级：发送普通消息
-      await this.send(chatId, `${title}\n${content}`, options)
+      const result = await this.send(chatId, `${title}\n${content}`, options)
+      // 普通 send 不返回 messageId，返回空字符串
+      return ''
+    }
+  }
+
+  /** 删除消息 */
+  async deleteMessage(chatId: string, messageId: string): Promise<void> {
+    const { chatId: realChatId } = this.parseChatId(chatId)
+    try {
+      await this.bot.api.deleteMessage(realChatId, Number(messageId))
+      logger.debug('Message deleted', { chatId: realChatId, messageId })
+    } catch (error) {
+      logger.error('Error deleting Telegram message', { chatId: realChatId, messageId, error: String(error) })
     }
   }
 

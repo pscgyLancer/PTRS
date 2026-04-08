@@ -490,12 +490,22 @@ export class Engine {
     }
   }
 
-  /** 全局累积的思考内容（整个对话，用于最终汇总） */
-  private globalAccumulatedThinking = ''
-  /** 全局累积的工具使用记录（整个对话，用于最终汇总） */
-  private globalAccumulatedToolUses: Array<{ toolName: string; toolInput: unknown; toolResult?: string }> = []
+  /** 思考记录（带时间戳和消息ID） */
+  private thinkingRecords: Array<{ content: string; time: Date; messageId?: string }> = []
+  /** 工具调用记录（tool_use + tool_result 配对，带时间戳和消息ID） */
+  private toolRecords: Array<{
+    toolName: string
+    toolInput: unknown
+    toolResult?: string
+    useTime: Date
+    useMessageId?: string
+    resultTime?: Date
+    resultMessageId?: string
+  }> = []
   /** 当前对话的chatId（用于验证消息归属） */
   private auxMessageChatId?: string
+  /** 是否已发送过汇总消息（防止重复发送） */
+  private hasSentSummary = false
 
   /** 处理 Agent 事件 */
   private async handleAgentEvent(
@@ -520,56 +530,63 @@ export class Engine {
         break
 
       case 'thinking':
-        // 思考过程 - 立即发送并累积到全局
+        // 思考过程 - 立即发送并记录
         if (event.content) {
           logger.debug('Thinking', { preview: event.content.slice(0, 100) })
-          this.globalAccumulatedThinking += (this.globalAccumulatedThinking ? '\n\n' : '') + event.content
-          // 立即发送
           const thinkingMsg = this.formatThinkingMessage(event.content, platform.name)
+          let messageId = ''
           if (platform.sendCollapsible) {
-            await platform.sendCollapsible(chatId, thinkingMsg.title, thinkingMsg.content, { parseMode: 'Markdown' })
+            messageId = await platform.sendCollapsible(chatId, thinkingMsg.title, thinkingMsg.content, { parseMode: 'Markdown' })
           } else {
-            await platform.send(chatId, `💭 *思考过程*\n\n${event.content.slice(0, 200)}...`, { parseMode: 'Markdown' })
+            messageId = await platform.send(chatId, `💭 *思考过程*\n\n${event.content.slice(0, 200)}...`, { parseMode: 'Markdown' })
           }
+          this.thinkingRecords.push({ content: event.content, time: new Date(), messageId })
         }
         break
 
       case 'tool_use':
-        // 工具调用 - 立即发送并累积到全局
+        // 工具调用 - 立即发送并记录
         logger.debug('Tool use', { tool: event.toolName, input: event.toolInput })
         if (event.toolName) {
-          const toolData = {
+          const toolMsg = this.formatToolUseMessage(event.toolName, event.toolInput, platform.name)
+          let messageId = ''
+          if (platform.sendCollapsible) {
+            messageId = await platform.sendCollapsible(chatId, toolMsg.title, toolMsg.content, { parseMode: 'Markdown' })
+          } else {
+            messageId = await platform.send(chatId, toolMsg.content, { parseMode: 'Markdown' })
+          }
+          this.toolRecords.push({
             toolName: event.toolName,
             toolInput: event.toolInput,
-            toolResult: undefined as string | undefined
-          }
-          this.globalAccumulatedToolUses.push(toolData)
-          // 立即发送
-          const toolMsg = this.formatToolUseMessage(event.toolName, event.toolInput, platform.name)
-          if (platform.sendCollapsible) {
-            await platform.sendCollapsible(chatId, toolMsg.title, toolMsg.content, { parseMode: 'Markdown' })
-          } else {
-            await platform.send(chatId, toolMsg.content, { parseMode: 'Markdown' })
-          }
+            useTime: new Date(),
+            useMessageId: messageId
+          })
         }
         break
 
       case 'tool_result':
-        // 工具结果 - 立即发送并更新全局
+        // 工具结果 - 立即发送并更新记录
         if (event.toolResult || event.content) {
-          const result = String(event.toolResult || event.content || '')
-          logger.debug('Tool result', { preview: result.slice(0, 100) })
-          // 更新全局记录中的结果
-          const lastGlobalTool = this.globalAccumulatedToolUses[this.globalAccumulatedToolUses.length - 1]
-          if (lastGlobalTool && lastGlobalTool.toolResult === undefined) {
-            lastGlobalTool.toolResult = result
+          const result = String(event.toolResult || event.content || '').trim()
+          // 只有非空结果才处理和发送
+          if (!result) {
+            logger.debug('Empty tool result, skipping')
+            break
           }
-          // 立即发送
+          logger.debug('Tool result', { preview: result.slice(0, 100) })
           const resultMsg = this.formatToolResultMessage(event.toolName || 'unknown', result, platform.name)
+          let messageId = ''
           if (platform.sendCollapsible) {
-            await platform.sendCollapsible(chatId, resultMsg.title, resultMsg.content, { parseMode: 'Markdown' })
+            messageId = await platform.sendCollapsible(chatId, resultMsg.title, resultMsg.content, { parseMode: 'Markdown' })
           } else {
-            await platform.send(chatId, resultMsg.content, { parseMode: 'Markdown' })
+            messageId = await platform.send(chatId, resultMsg.content, { parseMode: 'Markdown' })
+          }
+          // 找到最后一个没有结果的 tool 记录并添加结果
+          const lastTool = this.toolRecords[this.toolRecords.length - 1]
+          if (lastTool && lastTool.toolResult === undefined) {
+            lastTool.toolResult = result
+            lastTool.resultTime = new Date()
+            lastTool.resultMessageId = messageId
           }
         }
         break
@@ -588,40 +605,83 @@ export class Engine {
         break
 
       case 'done':
-        // 最终消息：发送汇总消息
-        await this.sendFinalSummaryMessage(platform, chatId)
+        // 最终消息：撤回单条消息，发送汇总消息（只发送一次）
+        if (!this.hasSentSummary) {
+          this.hasSentSummary = true
+          await this.sendFinalSummaryMessage(platform, chatId)
+        }
         break
     }
   }
 
   /** 重置辅助消息状态 */
   private resetAuxState(): void {
-    this.globalAccumulatedThinking = ''
-    this.globalAccumulatedToolUses = []
+    this.thinkingRecords = []
+    this.toolRecords = []
     this.auxMessageChatId = undefined
+    this.hasSentSummary = false
   }
 
   /** 发送最终的汇总消息 */
   private async sendFinalSummaryMessage(platform: Platform, chatId: string): Promise<void> {
-    const hasGlobalThinking = this.globalAccumulatedThinking.length > 0
-    const hasGlobalTools = this.globalAccumulatedToolUses.length > 0
+    const hasThinking = this.thinkingRecords.length > 0
+    const hasTools = this.toolRecords.length > 0
 
-    if (!hasGlobalThinking && !hasGlobalTools) {
+    if (!hasThinking && !hasTools) {
       return
     }
 
-    // 使用全局累积的内容格式化最终消息
-    const auxMsg = this.formatGlobalAccumulatedAuxMessage(platform.name)
+    // 先撤回所有单条消息
+    await this.deleteAuxMessages(platform, chatId)
+
+    // 分段发送汇总消息（避免过长）
+    const summaryMessages = this.formatSummaryMessages(platform.name)
     
-    if (platform.sendCollapsible) {
-      await platform.sendCollapsible(chatId, auxMsg.title, auxMsg.content, { parseMode: 'Markdown' })
-    } else {
-      await platform.send(chatId, `${auxMsg.title}\n\n${auxMsg.content}`, { parseMode: 'Markdown' })
+    for (const msg of summaryMessages) {
+      if (platform.sendCollapsible) {
+        await platform.sendCollapsible(chatId, msg.title, msg.content, { parseMode: 'Markdown' })
+      } else {
+        await platform.send(chatId, `${msg.title}\n\n${msg.content}`, { parseMode: 'Markdown' })
+      }
     }
 
-    // 清空全局累积
-    this.globalAccumulatedThinking = ''
-    this.globalAccumulatedToolUses = []
+    // 清空记录
+    this.thinkingRecords = []
+    this.toolRecords = []
+  }
+
+  /** 删除所有辅助消息（think + tool_use + tool_result） */
+  private async deleteAuxMessages(platform: Platform, chatId: string): Promise<void> {
+    if (!platform.deleteMessage) {
+      logger.debug('Platform does not support deleteMessage', { platform: platform.name })
+      return
+    }
+
+    const messageIds: string[] = []
+    
+    // 收集所有消息ID
+    for (const record of this.thinkingRecords) {
+      if (record.messageId) messageIds.push(record.messageId)
+    }
+    for (const record of this.toolRecords) {
+      if (record.useMessageId) messageIds.push(record.useMessageId)
+      if (record.resultMessageId) messageIds.push(record.resultMessageId)
+    }
+
+    if (messageIds.length === 0) {
+      return
+    }
+
+    logger.debug('Deleting aux messages', { count: messageIds.length, platform: platform.name })
+    
+    // 批量删除消息
+    for (const messageId of messageIds) {
+      try {
+        await platform.deleteMessage(chatId, messageId)
+      } catch (error) {
+        logger.error('Failed to delete message', { messageId, error: String(error) })
+      }
+    }
   }
 
   /** 格式化思考消息 */
@@ -698,97 +758,138 @@ export class Engine {
 
   /** Telegram 消息最大长度（预留安全边距） */
   private readonly TELEGRAM_MAX_LENGTH = 3800
+  /** 每条汇总消息的最大工具组数 */
+  private readonly MAX_TOOLS_PER_SUMMARY = 5
 
-  /** 格式化全局累积的辅助消息（整个对话的汇总） */
-  private formatGlobalAccumulatedAuxMessage(platform: string): { title: string; content: string } {
-    const hasThinking = this.globalAccumulatedThinking.length > 0
-    const hasTools = this.globalAccumulatedToolUses.length > 0
-    const title = hasTools 
-      ? `🔧 使用工具汇总 (${this.globalAccumulatedToolUses.length}个)` 
-      : '💭 思考过程汇总'
+  /** 格式化时间戳为可读格式 */
+  private formatTime(time: Date): string {
+    return time.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+  }
 
-    if (platform === 'telegram') {
-      // Telegram: 返回纯文本内容，由 sendCollapsible 包装
-      let content = ''
+  /** 格式化汇总消息（支持分段） */
+  private formatSummaryMessages(platform: string): Array<{ title: string; content: string }> {
+    const messages: Array<{ title: string; content: string }> = []
+    const hasThinking = this.thinkingRecords.length > 0
+    const hasTools = this.toolRecords.length > 0
 
-      // 先添加 thinking 内容
-      if (hasThinking) {
-        content += this.globalAccumulatedThinking
-      }
-
-      // 添加 tool_use 内容
-      if (hasTools) {
-        if (hasThinking) content += '\n\n'
-        for (const tool of this.globalAccumulatedToolUses) {
-          content += `${tool.toolName}`
-          if (tool.toolInput) {
-            let inputStr = ''
-            if (typeof tool.toolInput === 'string') {
-              inputStr = tool.toolInput
-            } else {
-              inputStr = JSON.stringify(tool.toolInput, null, 2)
-            }
-            // 限制单个工具输入长度
-            if (inputStr.length > 500) {
-              inputStr = inputStr.slice(0, 500) + '\n... (已截断)'
-            }
-            content += `\n${inputStr}`
-          }
-          if (tool.toolResult) {
-            const truncated = tool.toolResult.length > 200 ? tool.toolResult.slice(0, 200) + '\n... (已截断)' : tool.toolResult
-            content += `\n📤 结果:\n${truncated}`
-          }
-          content += '\n\n'
-        }
-      }
-      // 截断过长的内容
-      let finalContent = content.trim()
-      if (finalContent.length > this.TELEGRAM_MAX_LENGTH) {
-        finalContent = finalContent.slice(0, this.TELEGRAM_MAX_LENGTH) + '\n\n... (内容过长，已截断)'
-      }
-      return { title, content: finalContent }
+    if (!hasThinking && !hasTools) {
+      return messages
     }
 
-    // 其他平台使用 Markdown
-    let content = ''
-
-    // 先添加 thinking 内容
+    // 先处理 thinking 记录（通常较少，放在一条消息中）
     if (hasThinking) {
-      content += `**💭 思考过程**\n\n${this.globalAccumulatedThinking}`
-    }
-
-    // 添加 tool_use 内容
-    if (hasTools) {
-      if (hasThinking) content += '\n\n'
-      content += `**🔧 使用工具 (${this.globalAccumulatedToolUses.length}个)**\n\n`
-      for (const tool of this.globalAccumulatedToolUses) {
-        content += `**${tool.toolName}**`
-        if (tool.toolInput) {
-          let inputStr = ''
-          if (typeof tool.toolInput === 'string') {
-            inputStr = tool.toolInput
-          } else {
-            inputStr = JSON.stringify(tool.toolInput, null, 2)
-          }
-          // 限制单个工具输入长度
-          if (inputStr.length > 500) {
-            inputStr = inputStr.slice(0, 500) + '\n... (已截断)'
-          }
-          content += `\n\`\`\`\n${inputStr}\n\`\`\``
+      if (platform === 'telegram') {
+        let content = ''
+        for (const record of this.thinkingRecords) {
+          content += `[${this.formatTime(record.time)}]\n${record.content}\n\n`
         }
-        if (tool.toolResult) {
-          const truncated = tool.toolResult.length > 200 ? tool.toolResult.slice(0, 200) + '\n... (已截断)' : tool.toolResult
-          content += `\n📤 结果:\n\`\`\`\n${truncated}\n\`\`\``
+        messages.push({
+          title: `💭 思考过程汇总 (${this.thinkingRecords.length}条)`,
+          content: content.trim()
+        })
+      } else {
+        let content = ''
+        for (const record of this.thinkingRecords) {
+          content += `**${this.formatTime(record.time)}**\n${record.content}\n\n`
         }
-        content += '\n\n'
+        messages.push({
+          title: `💭 思考过程汇总 (${this.thinkingRecords.length}条)`,
+          content: content.trim()
+        })
       }
     }
-    let finalContent = content.trim()
-    // 截断过长的内容
-    if (finalContent.length > this.TELEGRAM_MAX_LENGTH) {
-      finalContent = finalContent.slice(0, this.TELEGRAM_MAX_LENGTH) + '\n\n... (内容过长，已截断)'
+
+    // 处理 tool 记录（可能较多，需要分段）
+    if (hasTools) {
+      const totalTools = this.toolRecords.length
+      let currentIndex = 0
+      let partNumber = 1
+
+      while (currentIndex < totalTools) {
+        const endIndex = Math.min(currentIndex + this.MAX_TOOLS_PER_SUMMARY, totalTools)
+        const toolsInThisMessage = this.toolRecords.slice(currentIndex, endIndex)
+        const isMultiPart = totalTools > this.MAX_TOOLS_PER_SUMMARY
+
+        if (platform === 'telegram') {
+          let content = ''
+          for (let i = 0; i < toolsInThisMessage.length; i++) {
+            const tool = toolsInThisMessage[i]
+            const globalIndex = currentIndex + i + 1
+            content += `[${globalIndex}] ${tool.toolName}\n`
+            content += `调用: ${this.formatTime(tool.useTime)}\n`
+            
+            if (tool.toolInput) {
+              let inputStr = ''
+              if (typeof tool.toolInput === 'string') {
+                inputStr = tool.toolInput
+              } else {
+                inputStr = JSON.stringify(tool.toolInput, null, 2)
+              }
+              if (inputStr.length > 300) {
+                inputStr = inputStr.slice(0, 300) + '\n... (已截断)'
+              }
+              content += `输入:\n${inputStr}\n`
+            }
+            
+            if (tool.toolResult) {
+              const resultTimeStr = tool.resultTime ? ` (${this.formatTime(tool.resultTime)})` : ''
+              const truncated = tool.toolResult.length > 200 
+                ? tool.toolResult.slice(0, 200) + '\n... (已截断)' 
+                : tool.toolResult
+              content += `结果${resultTimeStr}:\n${truncated}\n`
+            }
+            content += '\n'
+          }
+
+          const title = isMultiPart 
+            ? `🔧 使用工具汇总 (${currentIndex + 1}-${endIndex}/${totalTools})`
+            : `🔧 使用工具汇总 (${totalTools}个)`
+          
+          messages.push({ title, content: content.trim() })
+        } else {
+          let content = ''
+          for (let i = 0; i < toolsInThisMessage.length; i++) {
+            const tool = toolsInThisMessage[i]
+            const globalIndex = currentIndex + i + 1
+            content += `**[${globalIndex}] ${tool.toolName}**\n`
+            content += `调用: ${this.formatTime(tool.useTime)}\n`
+            
+            if (tool.toolInput) {
+              let inputStr = ''
+              if (typeof tool.toolInput === 'string') {
+                inputStr = tool.toolInput
+              } else {
+                inputStr = JSON.stringify(tool.toolInput, null, 2)
+              }
+              if (inputStr.length > 300) {
+                inputStr = inputStr.slice(0, 300) + '\n... (已截断)'
+              }
+              content += `\`\`\`\n${inputStr}\n\`\`\`\n`
+            }
+            
+            if (tool.toolResult) {
+              const resultTimeStr = tool.resultTime ? ` (${this.formatTime(tool.resultTime)})` : ''
+              const truncated = tool.toolResult.length > 200 
+                ? tool.toolResult.slice(0, 200) + '\n... (已截断)' 
+                : tool.toolResult
+              content += `📤 结果${resultTimeStr}:\n\`\`\`\n${truncated}\n\`\`\`\n`
+            }
+            content += '\n'
+          }
+
+          const title = isMultiPart 
+            ? `🔧 使用工具汇总 (${currentIndex + 1}-${endIndex}/${totalTools})`
+            : `🔧 使用工具汇总 (${totalTools}个)`
+          
+          messages.push({ title, content: content.trim() })
+        }
+
+        currentIndex = endIndex
+        partNumber++
+      }
     }
-    return { title, content: finalContent }
+
+    return messages
   }
 
   /** HTML 转义 */

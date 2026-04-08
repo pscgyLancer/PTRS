@@ -1,8 +1,9 @@
 // 配置加载
 
-import { readFile, access, mkdir, writeFile } from 'fs/promises'
+import { readFile, access, mkdir, writeFile, cp } from 'fs/promises'
 import { resolve, dirname } from 'path'
 import { homedir } from 'os'
+import { fileURLToPath } from 'url'
 import type { AppConfig, PermissionMode } from '../core/types.js'
 import { logger } from '../utils/logger.js'
 
@@ -31,110 +32,13 @@ const defaultConfig: AppConfig = {
   projects: [],
 }
 
-/** 默认配置文件内容 */
-const defaultConfigContent = `{
-  // ==================== Agent 配置 ====================
-  // 与 Claude Code settings.json 结构完全一致
-  "agent": {
-    // 使用的 Claude 模型
-    "model": "claude-sonnet-4-20250514",
-
-    // 权限配置（与 Claude Code settings.json 完全一致）
-    "permissions": {
-      // 允许的操作
-      "allow": ["Edit", "Write", "Bash"],
-      // 拒绝的操作
-      "deny": [],
-      // 需要询问的操作
-      "ask": [],
-      // 默认权限模式
-      // - default: 默认模式，每次操作都需要确认
-      // - acceptEdits: 自动接受文件编辑操作
-      // - bypassPermissions: 跳过所有权限检查（危险）
-      // - plan: 规划模式，只生成计划不执行
-      "defaultMode": "acceptEdits"
-    },
-
-    // 跳过危险模式权限提示（bypassPermissions 模式需要）
-    "skipDangerousModePermissionPrompt": false,
-
-    // 系统提示词配置
-    "systemPrompt": { "type": "preset", "preset": "claude_code" },
-
-    // 设置来源，决定 Claude Code 从哪些位置加载设置文件
-    // - "user": 加载全局用户设置 ~/.claude/settings.json
-    // - "project": 加载项目设置 .claude/settings.json 和 CLAUDE.md（必须包含才能加载 CLAUDE.md）
-    // - "local": 加载本地设置 .claude/settings.local.json（通常存放敏感信息）
-    // 可组合使用，如 ["user", "project"] 表示先加载用户设置，再加载项目设置（后者覆盖前者）
-    "settingSources": ["project"]
-  },
-
-  // ==================== 平台配置 ====================
-  "platforms": {
-    // Telegram 平台配置
-    "telegram": {
-      // 是否启用该平台
-      "enabled": true,
-
-      // Bot Token，从 @BotFather 获取
-      // 支持环境变量替换: \${TELEGRAM_BOT_TOKEN}
-      "token": "\${TELEGRAM_BOT_TOKEN}",
-
-      // 代理地址（可选）
-      // 如果无法直连 Telegram API，可配置 HTTP/SOCKS5 代理
-      // 示例: "http://127.0.0.1:7890" 或 "socks5://127.0.0.1:1080"
-      // 也可通过环境变量 HTTPS_PROXY / HTTP_PROXY 设置
-      // "proxy": "http://127.0.0.1:7890",
-
-      // 允许访问的用户 ID 列表
-      // 留空则允许所有用户访问
-      // 示例: ["123456789", "987654321"]
-      "allowedUsers": []
-    },
-
-    // 飞书平台配置
-    "feishu": {
-      // 是否启用该平台
-      "enabled": true,
-
-      // 飞书应用凭证
-      // 从飞书开放平台获取: https://open.feishu.cn/
-      "appId": "\${FEISHU_APP_ID}",
-      "appSecret": "\${FEISHU_APP_SECRET}",
-
-      // 允许访问的用户 open_id 列表
-      // 留空则允许所有用户访问
-      "allowedUsers": []
-    }
-  },
-
-  // ==================== 项目配置 ====================
-  // 定义不同平台对应的工作目录
-  "projects": [
-    {
-      // 关联的平台: telegram 或 feishu
-      "platform": "telegram",
-
-      // 工作目录，Agent 将在此目录下执行操作
-      // 可以是相对路径（相对于项目根目录）或绝对路径
-      "workDir": "."
-    }
-    // 可配置多个项目，关联不同平台
-    // {
-    //   "platform": "feishu",
-    //   "workDir": "/path/to/project"
-    // }
-  ],
-
-  // ==================== 日志配置 ====================
-  // 日志级别: debug | info | warn | error
-  // - debug: 显示所有日志，包括详细的调试信息
-  // - info: 显示一般信息、警告和错误（默认）
-  // - warn: 只显示警告和错误
-  // - error: 只显示错误
-  "logLevel": "info"
+/** 获取示例配置文件路径 */
+function getExampleConfigPath(): string {
+  // 获取当前模块目录
+  const currentDir = dirname(fileURLToPath(import.meta.url))
+  // 示例配置在包根目录（dist 的上级目录）
+  return resolve(currentDir, '..', '..', 'config.example.jsonc')
 }
-`
 
 /** 替换环境变量 */
 function replaceEnvVars(value: string): string {
@@ -324,9 +228,18 @@ async function initConfigFile(configPath: string): Promise<void> {
     const configDir = dirname(configPath)
     await mkdir(configDir, { recursive: true })
 
-    // 写入默认配置文件
-    await writeFile(configPath, defaultConfigContent, 'utf-8')
-    logger.info('Created default config file', { path: configPath })
+    // 从示例配置文件复制
+    const examplePath = getExampleConfigPath()
+    try {
+      await access(examplePath)
+      await cp(examplePath, configPath)
+      logger.info('Copied example config file', { from: examplePath, to: configPath })
+    } catch {
+      // 示例文件不存在，回退到写入默认内容
+      logger.warn('Example config not found, using fallback', { path: examplePath })
+      await writeFile(configPath, JSON.stringify(defaultConfig, null, 2), 'utf-8')
+      logger.info('Created default config file', { path: configPath })
+    }
   } catch (error) {
     logger.error('Failed to create config file', { error: String(error), path: configPath })
     throw error

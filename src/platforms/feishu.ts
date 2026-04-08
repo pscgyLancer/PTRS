@@ -1184,9 +1184,9 @@ export class FeishuPlatform implements Platform {
                 '🤖 模型选择',
                 currentModel,
                 [
-                  { key: 'claude-sonnet-4-20250514', label: 'Sonnet 4', desc: '平衡性能与速度' },
-                  { key: 'claude-opus-4-20250514', label: 'Opus 4', desc: '最强性能' },
-                  { key: 'claude-3-5-haiku-20241022', label: 'Haiku 3.5', desc: '最快响应' },
+                  { key: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
+                  { key: 'claude-opus-4-6', label: 'Opus 4.6' },
+                  { key: 'claude-haiku-4-5-20251001', label: 'Haiku 4.5' },
                 ],
                 '/model',
                 sessionKey
@@ -1458,9 +1458,9 @@ export class FeishuPlatform implements Platform {
                 '🤖 模型选择',
                 args,
                 [
-                  { key: 'claude-sonnet-4-20250514', label: 'Sonnet 4', desc: '平衡性能与速度' },
-                  { key: 'claude-opus-4-20250514', label: 'Opus 4', desc: '最强性能' },
-                  { key: 'claude-3-5-haiku-20241022', label: 'Haiku 3.5', desc: '最快响应' },
+                  { key: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
+                  { key: 'claude-opus-4-6', label: 'Opus 4.6' },
+                  { key: 'claude-haiku-4-5-20251001', label: 'Haiku 4.5' },
                 ],
                 '/model',
                 sessionKey
@@ -1580,11 +1580,11 @@ export class FeishuPlatform implements Platform {
     return null
   }
 
-  /** 发送消息（飞书统一使用卡片） */
-  async send(chatId: string, text: string, options?: SendOptions): Promise<void> {
+  /** 发送消息（飞书统一使用卡片），返回 messageId */
+  async send(chatId: string, text: string, options?: SendOptions): Promise<string> {
     const sessionKey = `feishu:${chatId}`
     try {
-      await this.client.im.message.create({
+      const result = await this.client.im.message.create({
         params: { receive_id_type: 'chat_id' },
         data: {
           receive_id: chatId,
@@ -1592,16 +1592,18 @@ export class FeishuPlatform implements Platform {
           content: buildCard(text, options?.inlineKeyboard, sessionKey),
         },
       })
+      return result.data?.message_id || ''
     } catch (error) {
       logger.error('Error sending Feishu message', { chatId, error: String(error) })
+      return ''
     }
   }
 
-  /** 发送可折叠消息（使用飞书折叠面板） */
-  async sendCollapsible(chatId: string, title: string, content: string, _options?: SendOptions): Promise<void> {
+  /** 发送可折叠消息（使用飞书折叠面板），返回 messageId */
+  async sendCollapsible(chatId: string, title: string, content: string, _options?: SendOptions): Promise<string> {
     try {
       const cardContent = buildCollapsibleCard(title, content)
-      await this.client.im.message.create({
+      const result = await this.client.im.message.create({
         params: { receive_id_type: 'chat_id' },
         data: {
           receive_id: chatId,
@@ -1609,10 +1611,23 @@ export class FeishuPlatform implements Platform {
           content: cardContent,
         },
       })
+      return result.data?.message_id || ''
     } catch (error) {
       logger.error('Error sending Feishu collapsible message', { chatId, error: String(error) })
       // 降级：发送普通消息
-      await this.send(chatId, `${title}\n${content}`, _options)
+      return this.send(chatId, `${title}\n${content}`, _options)
+    }
+  }
+
+  /** 删除消息 */
+  async deleteMessage(chatId: string, messageId: string): Promise<void> {
+    try {
+      await this.client.im.message.delete({
+        path: { message_id: messageId },
+      })
+      logger.debug('Feishu message deleted', { chatId, messageId })
+    } catch (error) {
+      logger.error('Error deleting Feishu message', { chatId, messageId, error: String(error) })
     }
   }
 
@@ -1837,9 +1852,9 @@ export class FeishuPlatform implements Platform {
         card = buildSelectCard(
           '🤖 模型选择', currentModel,
           [
-            { key: 'claude-sonnet-4-20250514', label: 'Sonnet 4', desc: '平衡性能与速度' },
-            { key: 'claude-opus-4-20250514', label: 'Opus 4', desc: '最强性能' },
-            { key: 'claude-3-5-haiku-20241022', label: 'Haiku 3.5', desc: '最快响应' },
+            { key: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
+            { key: 'claude-opus-4-6', label: 'Opus 4.6' },
+            { key: 'claude-haiku-4-5-20251001', label: 'Haiku 4.5' },
           ],
           '/model', sessionKey,
         )

@@ -124,11 +124,14 @@ export interface StreamingController {
 export interface Platform {
   readonly name: string
   start(handler: MessageHandler): Promise<void>
-  send(chatId: string, text: string, options?: SendOptions): Promise<void>
+  /** 发送消息，返回 messageId */
+  send(chatId: string, text: string, options?: SendOptions): Promise<string>
   /** 编辑已有消息（用于 InlineKeyboard 回调翻页等场景） */
   editMessage?(chatId: string, messageId: string, text: string, options?: SendOptions): Promise<void>
-  /** 发送可折叠消息（用于 thinking、tool_use 等辅助信息） */
-  sendCollapsible?(chatId: string, title: string, content: string, options?: SendOptions): Promise<void>
+  /** 删除消息 */
+  deleteMessage?(chatId: string, messageId: string): Promise<void>
+  /** 发送可折叠消息（用于 thinking、tool_use 等辅助信息），返回 messageId */
+  sendCollapsible?(chatId: string, title: string, content: string, options?: SendOptions): Promise<string>
   sendStreaming?(chatId: string, options?: SendOptions): Promise<StreamingController>
   sendHelpCard?(chatId: string, groupKey?: string): Promise<void>
   /** 发送交互式帮助菜单（Telegram 用 InlineKeyboard） */

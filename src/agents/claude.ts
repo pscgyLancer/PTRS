@@ -122,6 +122,25 @@ export class ClaudeAgent implements Agent {
             }
             break
 
+          case 'user':
+            // 用户消息（包含 tool_result）
+            if (msg.message?.content) {
+              const content = msg.message.content
+              logger.debug('Processing user message for tool_result', { contentType: typeof content, isArray: Array.isArray(content) })
+
+              // 提取 tool_result 内容并发送事件
+              const toolResults = this.extractToolResults(content)
+              logger.debug('Extracted tool_results from user message', { count: toolResults.length })
+              for (const toolResult of toolResults) {
+                onEvent({
+                  type: 'tool_result',
+                  toolName: toolResult.name,
+                  toolResult: toolResult.result,
+                })
+              }
+            }
+            break
+
           case 'assistant':
             // 助手消息
             if (msg.message?.content) {
