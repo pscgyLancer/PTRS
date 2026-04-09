@@ -23,6 +23,7 @@ export interface SendRequest {
   message?: string
   images?: Array<{ data: string; fileName: string; mimeType: string }>
   files?: Array<{ data: string; fileName: string; mimeType: string }>
+  targetChat?: { platform: string; chatId: string }
 }
 
 /** 消息引擎 */
@@ -45,6 +46,8 @@ export class Engine {
   private outboxProcessing = new Set<string>()
   /** outbox 当前关联的 chatId（最近一次对话的 chat） */
   private lastChatContext?: { platform: string; chatId: string }
+  /** session ID 到 chatContext 的映射（用于并发场景下的精确路由） */
+  private sessionToChatContext = new Map<string, { platform: string; chatId: string }>()
   /** 内嵌 API Server（供 CLI send 使用） */
   private apiServer?: Server
   private ptrsDir: string
@@ -54,9 +57,11 @@ export class Engine {
     platform: string
     chatId: string
   }>()
-  /** 本次会话自动允许所有权限的 chat（用户点了"允许所有"后记录） */
+  /** 本次会话自动允许所有权限的 chat（用户点了“允许所有”后记录） */
   private autoApproveChats = new Set<string>()
-
+  /** 当前活跃的 chatKey（用于生成独立 outbox 目录） */
+  private activeChatKey?: string
+  
   constructor(config: EngineConfig) {
     this.sessions = new SessionManager()
     this.agents = config.agents
@@ -498,14 +503,17 @@ export class Engine {
     toolInput: unknown
     toolResult?: string
     useTime: Date
-    useMessageId?: string
     resultTime?: Date
-    resultMessageId?: string
+    messageId?: string
   }> = []
+  /** 文本消息记录（用于跟踪已发送的文本消息） */
+  private textRecords: Array<{ content: string; messageId: string }> = []
   /** 当前对话的chatId（用于验证消息归属） */
   private auxMessageChatId?: string
-  /** 是否已发送过汇总消息（防止重复发送） */
-  private hasSentSummary = false
+  /** 是否已发送过最终消息（防止重复发送） */
+  private hasSentFinal = false
+  /** 当前累积的文本片段（用于检测新增内容） */
+  private currentTextChunk = ''
 
   /** 处理 Agent 事件 */
   private async handleAgentEvent(
@@ -523,14 +531,20 @@ export class Engine {
 
     switch (event.type) {
       case 'text':
-        // 流式文本更新（Agent 返回的是增量，引擎已累积为完整文本）
-        if (streamingController && accumulatedText) {
-          await streamingController.update(accumulatedText)
+        // 文本消息 - 立即单条发送，不汇总不撤回
+        if (accumulatedText) {
+          // 直接发送完整累积文本（Agent 返回的是增量，引擎已累积为完整文本）
+          // 但为了按顺序发送，我们需要检测新增内容
+          const newContent = accumulatedText.slice(this.currentTextChunk.length)
+          if (newContent.trim()) {
+            await platform.send(chatId, newContent.trim(), { parseMode: 'Markdown' })
+            this.currentTextChunk = accumulatedText
+          }
         }
         break
 
       case 'thinking':
-        // 思考过程 - 立即发送并记录
+        // 思考过程 - 立即发送单条消息
         if (event.content) {
           logger.debug('Thinking', { preview: event.content.slice(0, 100) })
           const thinkingMsg = this.formatThinkingMessage(event.content, platform.name)
@@ -545,49 +559,47 @@ export class Engine {
         break
 
       case 'tool_use':
-        // 工具调用 - 立即发送并记录
-        logger.debug('Tool use', { tool: event.toolName, input: event.toolInput })
+        // 工具调用 - 只记录，不立即发送（等待 tool_result 一起显示）
+        logger.debug('Tool use recorded', { tool: event.toolName, input: event.toolInput })
         if (event.toolName) {
-          const toolMsg = this.formatToolUseMessage(event.toolName, event.toolInput, platform.name)
+          this.toolRecords.push({
+            toolName: event.toolName,
+            toolInput: event.toolInput,
+            useTime: new Date()
+          })
+        }
+        break
+
+      case 'tool_result':
+        // 工具结果 - 找到对应的 tool_use，一起发送单条消息
+        if (event.toolResult || event.content) {
+          const result = String(event.toolResult || event.content || '').trim()
+          if (!result) {
+            logger.debug('Empty tool result, skipping')
+            break
+          }
+          logger.debug('Tool result received', { preview: result.slice(0, 100) })
+          
+          // 找到最后一个没有结果的 tool 记录
+          const lastTool = this.toolRecords[this.toolRecords.length - 1]
+          if (!lastTool || lastTool.toolResult !== undefined) {
+            logger.warn('No matching tool_use for tool_result', { toolName: event.toolName })
+            break
+          }
+          
+          // 更新记录
+          lastTool.toolResult = result
+          lastTool.resultTime = new Date()
+          
+          // 发送单条消息（tool_use + tool_result）
+          const toolMsg = this.formatSingleToolMessage(lastTool, platform.name)
           let messageId = ''
           if (platform.sendCollapsible) {
             messageId = await platform.sendCollapsible(chatId, toolMsg.title, toolMsg.content, { parseMode: 'Markdown' })
           } else {
             messageId = await platform.send(chatId, toolMsg.content, { parseMode: 'Markdown' })
           }
-          this.toolRecords.push({
-            toolName: event.toolName,
-            toolInput: event.toolInput,
-            useTime: new Date(),
-            useMessageId: messageId
-          })
-        }
-        break
-
-      case 'tool_result':
-        // 工具结果 - 立即发送并更新记录
-        if (event.toolResult || event.content) {
-          const result = String(event.toolResult || event.content || '').trim()
-          // 只有非空结果才处理和发送
-          if (!result) {
-            logger.debug('Empty tool result, skipping')
-            break
-          }
-          logger.debug('Tool result', { preview: result.slice(0, 100) })
-          const resultMsg = this.formatToolResultMessage(event.toolName || 'unknown', result, platform.name)
-          let messageId = ''
-          if (platform.sendCollapsible) {
-            messageId = await platform.sendCollapsible(chatId, resultMsg.title, resultMsg.content, { parseMode: 'Markdown' })
-          } else {
-            messageId = await platform.send(chatId, resultMsg.content, { parseMode: 'Markdown' })
-          }
-          // 找到最后一个没有结果的 tool 记录并添加结果
-          const lastTool = this.toolRecords[this.toolRecords.length - 1]
-          if (lastTool && lastTool.toolResult === undefined) {
-            lastTool.toolResult = result
-            lastTool.resultTime = new Date()
-            lastTool.resultMessageId = messageId
-          }
+          lastTool.messageId = messageId
         }
         break
 
@@ -605,10 +617,17 @@ export class Engine {
         break
 
       case 'done':
-        // 最终消息：撤回单条消息，发送汇总消息（只发送一次）
-        if (!this.hasSentSummary) {
-          this.hasSentSummary = true
-          await this.sendFinalSummaryMessage(platform, chatId)
+        // 最终消息：发送成本信息（作为 text 消息），撤回 think/tool 单条消息，发送汇总
+        if (!this.hasSentFinal) {
+          this.hasSentFinal = true
+          // 先发送成本信息作为 text 消息
+          if (event.costUSD !== undefined || event.inputTokens !== undefined || event.outputTokens !== undefined) {
+            const costInfo = this.formatCostInfo(event.costUSD, event.inputTokens, event.outputTokens)
+            if (costInfo) {
+              await platform.send(chatId, costInfo, { parseMode: 'Markdown' })
+            }
+          }
+          await this.sendFinalSummaryMessage(platform, chatId, event)
         }
         break
     }
@@ -619,39 +638,24 @@ export class Engine {
     this.thinkingRecords = []
     this.toolRecords = []
     this.auxMessageChatId = undefined
-    this.hasSentSummary = false
+    this.hasSentFinal = false
+    this.currentTextChunk = ''
   }
 
-  /** 发送最终的汇总消息 */
-  private async sendFinalSummaryMessage(platform: Platform, chatId: string): Promise<void> {
-    const hasThinking = this.thinkingRecords.length > 0
-    const hasTools = this.toolRecords.length > 0
-
-    if (!hasThinking && !hasTools) {
-      return
-    }
-
-    // 先撤回所有单条消息
-    await this.deleteAuxMessages(platform, chatId)
-
-    // 分段发送汇总消息（避免过长）
-    const summaryMessages = this.formatSummaryMessages(platform.name)
+  /** 发送最终汇总消息（撤回单条，发送汇总） */
+  private async sendFinalSummaryMessage(platform: Platform, chatId: string, event: AgentEvent): Promise<void> {
+    // 1. 撤回所有单条消息（think + tool，不含 text）
+    await this.deleteAllAuxMessages(platform, chatId)
     
-    for (const msg of summaryMessages) {
-      if (platform.sendCollapsible) {
-        await platform.sendCollapsible(chatId, msg.title, msg.content, { parseMode: 'Markdown' })
-      } else {
-        await platform.send(chatId, `${msg.title}\n\n${msg.content}`, { parseMode: 'Markdown' })
-      }
-    }
-
-    // 清空记录
-    this.thinkingRecords = []
-    this.toolRecords = []
+    // 2. 发送汇总消息
+    await this.sendSummaryMessages(platform, chatId, event)
+    
+    // 3. 清空记录
+    this.resetAuxState()
   }
 
-  /** 删除所有辅助消息（think + tool_use + tool_result） */
-  private async deleteAuxMessages(platform: Platform, chatId: string): Promise<void> {
+  /** 删除所有辅助消息（think + tool，不含 text） */
+  private async deleteAllAuxMessages(platform: Platform, chatId: string): Promise<void> {
     if (!platform.deleteMessage) {
       logger.debug('Platform does not support deleteMessage', { platform: platform.name })
       return
@@ -659,20 +663,19 @@ export class Engine {
 
     const messageIds: string[] = []
     
-    // 收集所有消息ID
+    // 收集所有消息ID（think + tool）
     for (const record of this.thinkingRecords) {
       if (record.messageId) messageIds.push(record.messageId)
     }
     for (const record of this.toolRecords) {
-      if (record.useMessageId) messageIds.push(record.useMessageId)
-      if (record.resultMessageId) messageIds.push(record.resultMessageId)
+      if (record.messageId) messageIds.push(record.messageId)
     }
 
     if (messageIds.length === 0) {
       return
     }
 
-    logger.debug('Deleting aux messages', { count: messageIds.length, platform: platform.name })
+    logger.debug('Deleting all aux messages', { count: messageIds.length, platform: platform.name })
     
     // 批量删除消息
     for (const messageId of messageIds) {
@@ -682,6 +685,204 @@ export class Engine {
         logger.error('Failed to delete message', { messageId, error: String(error) })
       }
     }
+  }
+
+  /** 发送汇总消息（thinking 和 tools 分开） */
+  private async sendSummaryMessages(platform: Platform, chatId: string, event: AgentEvent): Promise<void> {
+    const hasThinking = this.thinkingRecords.length > 0
+    const hasTools = this.toolRecords.length > 0
+
+    // 1. 先发送思考过程汇总（独立消息）
+    if (hasThinking) {
+      const thinkingContent = this.buildThinkingSummaryContent(platform.name)
+      if (thinkingContent) {
+        const title = '思考过程'
+        if (platform.sendCollapsible) {
+          await platform.sendCollapsible(chatId, title, thinkingContent, { parseMode: 'text' })
+        } else {
+          await platform.send(chatId, `**${title}**\n\n${thinkingContent}`, { parseMode: 'Markdown' })
+        }
+      }
+    }
+
+    // 2. 再发送工具使用汇总（独立消息，可能分段）
+    if (hasTools) {
+      const toolParts = this.buildToolSummaryParts(platform.name)
+      for (let i = 0; i < toolParts.length; i++) {
+        const part = toolParts[i]
+        const title = toolParts.length > 1 
+          ? `使用工具 (${i + 1}/${toolParts.length})`
+          : `使用工具 (${this.toolRecords.length}个)`
+        
+        if (platform.sendCollapsible) {
+          await platform.sendCollapsible(chatId, title, part, { parseMode: 'text' })
+        } else {
+          await platform.send(chatId, `**${title}**\n\n${part}`, { parseMode: 'Markdown' })
+        }
+      }
+    }
+  }
+
+  /** 构建思考过程汇总内容 */
+  private buildThinkingSummaryContent(platform: string): string {
+    // Telegram 可折叠消息建议最大长度
+    const MAX_LENGTH = platform === 'telegram' ? 3000 : 3500
+
+    let content = ''
+    for (const record of this.thinkingRecords) {
+      content += `${record.content}\n\n`
+    }
+    
+    // 如果思考过程太长，截断
+    if (content.length > MAX_LENGTH) {
+      content = content.slice(0, MAX_LENGTH - 100) + '\n... (内容已截断)'
+    }
+    
+    return content.trim()
+  }
+
+  /** 构建工具使用汇总分段 */
+  private buildToolSummaryParts(platform: string): string[] {
+    const parts: string[] = []
+    const totalTools = this.toolRecords.length
+    
+    // Telegram 可折叠消息建议最大长度
+    const MAX_LENGTH = platform === 'telegram' ? 3000 : 3500
+    
+    // 每个消息最多 5 个工具
+    const toolsPerPart = 5
+    
+    for (let i = 0; i < totalTools; i += toolsPerPart) {
+      const toolBatch = this.toolRecords.slice(i, i + toolsPerPart)
+      let toolContent = ''
+      
+      for (const tool of toolBatch) {
+        // 提取 description
+        let description = ''
+        if (tool.toolInput && typeof tool.toolInput === 'object') {
+          const input = tool.toolInput as Record<string, unknown>
+          if (input.description && typeof input.description === 'string') {
+            description = input.description
+          }
+        }
+
+        // 工具标题
+        toolContent += `${tool.toolName}`
+        if (description) {
+          toolContent += ` - ${description}`
+        }
+        toolContent += '\n'
+
+        // 输入（简短显示）
+        if (tool.toolInput) {
+          let inputStr = ''
+          if (typeof tool.toolInput === 'string') {
+            inputStr = tool.toolInput
+          } else {
+            inputStr = JSON.stringify(tool.toolInput, null, 2)
+          }
+          // 限制输入长度
+          if (inputStr.length > 300) {
+            inputStr = inputStr.slice(0, 300) + '\n...'
+          }
+          toolContent += `${inputStr}\n`
+        }
+
+        // 结果
+        if (tool.toolResult) {
+          let resultStr = tool.toolResult
+          if (resultStr.length > 200) {
+            resultStr = resultStr.slice(0, 200) + '\n...'
+          }
+          toolContent += `结果: ${resultStr}\n`
+        }
+        toolContent += '\n'
+      }
+
+      parts.push(toolContent.trim())
+    }
+
+    return parts
+  }
+
+  /** 格式化单条工具消息（tool_use + tool_result） */
+  private formatSingleToolMessage(
+    tool: {
+      toolName: string
+      toolInput: unknown
+      toolResult?: string
+      useTime: Date
+    },
+    platform: string
+  ): { title: string; content: string } {
+    // 提取 description
+    let description = ''
+    if (tool.toolInput && typeof tool.toolInput === 'object') {
+      const input = tool.toolInput as Record<string, unknown>
+      if (input.description && typeof input.description === 'string') {
+        description = input.description
+      }
+    }
+
+    // 构建标题
+    const title = description
+      ? `🔧 ${tool.toolName} - ${description}`
+      : `🔧 ${tool.toolName}`
+
+    // 格式化输入
+    let inputStr = ''
+    if (tool.toolInput) {
+      if (typeof tool.toolInput === 'string') {
+        inputStr = tool.toolInput
+      } else {
+        inputStr = JSON.stringify(tool.toolInput, null, 2)
+      }
+    }
+    if (inputStr.length > 400) {
+      inputStr = inputStr.slice(0, 400) + '\n...'
+    }
+
+    // 格式化结果
+    let resultStr = tool.toolResult || ''
+    if (resultStr.length > 300) {
+      resultStr = resultStr.slice(0, 300) + '\n...'
+    }
+
+    if (platform === 'telegram') {
+      let content = `${tool.toolName}`
+      if (inputStr) {
+        content += `\n${inputStr}`
+      }
+      if (resultStr) {
+        content += `\n\n📤 ${resultStr}`
+      }
+      return { title, content }
+    }
+
+    // 其他平台使用 Markdown
+    let content = `**${tool.toolName}**`
+    if (inputStr) {
+      content += `\n\n\`\`\`\n${inputStr}\n\`\`\``
+    }
+    if (resultStr) {
+      content += `\n\n📤 \`\`\`\n${resultStr}\n\`\`\``
+    }
+    return { title, content }
+  }
+
+  /** 格式化成本信息（无 emoji） */
+  private formatCostInfo(costUSD?: number, inputTokens?: number, outputTokens?: number): string {
+    const parts: string[] = []
+    if (costUSD !== undefined && costUSD > 0) {
+      parts.push(`$${costUSD.toFixed(4)}`)
+    }
+    if (inputTokens !== undefined || outputTokens !== undefined) {
+      const input = inputTokens ?? 0
+      const output = outputTokens ?? 0
+      const total = input + output
+      parts.push(`${total.toLocaleString()} tokens`)
+    }
+    return parts.join(' · ')
   }
 
   /** 格式化思考消息 */
@@ -723,6 +924,12 @@ export class Engine {
       }
     }
 
+    // 限制内容长度（即时消息最多 800 字符）
+    const MAX_INPUT = 800
+    if (inputStr.length > MAX_INPUT) {
+      inputStr = inputStr.slice(0, MAX_INPUT) + '\n... (已截断)'
+    }
+
     if (platform === 'telegram') {
       // Telegram: 返回纯文本内容（不含 HTML 标签），由 sendCollapsible 包装
       // 内容中不再重复显示 description（已在标题中）
@@ -742,7 +949,7 @@ export class Engine {
   /** 格式化工具结果消息 */
   private formatToolResultMessage(toolName: string, result: string, platform: string): { title: string; content: string } {
     const title = `📤 ${toolName} 结果`
-    const truncated = result.length > 1000 ? result.slice(0, 1000) + '\n... (已截断)' : result
+    const truncated = result.length > 500 ? result.slice(0, 500) + '\n... (已截断)' : result
 
     if (platform === 'telegram') {
       // Telegram: 返回纯文本内容（不含 HTML 标签），由 sendCollapsible 包装
@@ -758,138 +965,10 @@ export class Engine {
 
   /** Telegram 消息最大长度（预留安全边距） */
   private readonly TELEGRAM_MAX_LENGTH = 3800
-  /** 每条汇总消息的最大工具组数 */
-  private readonly MAX_TOOLS_PER_SUMMARY = 5
 
   /** 格式化时间戳为可读格式 */
   private formatTime(time: Date): string {
     return time.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
-  }
-
-  /** 格式化汇总消息（支持分段） */
-  private formatSummaryMessages(platform: string): Array<{ title: string; content: string }> {
-    const messages: Array<{ title: string; content: string }> = []
-    const hasThinking = this.thinkingRecords.length > 0
-    const hasTools = this.toolRecords.length > 0
-
-    if (!hasThinking && !hasTools) {
-      return messages
-    }
-
-    // 先处理 thinking 记录（通常较少，放在一条消息中）
-    if (hasThinking) {
-      if (platform === 'telegram') {
-        let content = ''
-        for (const record of this.thinkingRecords) {
-          content += `[${this.formatTime(record.time)}]\n${record.content}\n\n`
-        }
-        messages.push({
-          title: `💭 思考过程汇总 (${this.thinkingRecords.length}条)`,
-          content: content.trim()
-        })
-      } else {
-        let content = ''
-        for (const record of this.thinkingRecords) {
-          content += `**${this.formatTime(record.time)}**\n${record.content}\n\n`
-        }
-        messages.push({
-          title: `💭 思考过程汇总 (${this.thinkingRecords.length}条)`,
-          content: content.trim()
-        })
-      }
-    }
-
-    // 处理 tool 记录（可能较多，需要分段）
-    if (hasTools) {
-      const totalTools = this.toolRecords.length
-      let currentIndex = 0
-      let partNumber = 1
-
-      while (currentIndex < totalTools) {
-        const endIndex = Math.min(currentIndex + this.MAX_TOOLS_PER_SUMMARY, totalTools)
-        const toolsInThisMessage = this.toolRecords.slice(currentIndex, endIndex)
-        const isMultiPart = totalTools > this.MAX_TOOLS_PER_SUMMARY
-
-        if (platform === 'telegram') {
-          let content = ''
-          for (let i = 0; i < toolsInThisMessage.length; i++) {
-            const tool = toolsInThisMessage[i]
-            const globalIndex = currentIndex + i + 1
-            content += `[${globalIndex}] ${tool.toolName}\n`
-            content += `调用: ${this.formatTime(tool.useTime)}\n`
-            
-            if (tool.toolInput) {
-              let inputStr = ''
-              if (typeof tool.toolInput === 'string') {
-                inputStr = tool.toolInput
-              } else {
-                inputStr = JSON.stringify(tool.toolInput, null, 2)
-              }
-              if (inputStr.length > 300) {
-                inputStr = inputStr.slice(0, 300) + '\n... (已截断)'
-              }
-              content += `输入:\n${inputStr}\n`
-            }
-            
-            if (tool.toolResult) {
-              const resultTimeStr = tool.resultTime ? ` (${this.formatTime(tool.resultTime)})` : ''
-              const truncated = tool.toolResult.length > 200 
-                ? tool.toolResult.slice(0, 200) + '\n... (已截断)' 
-                : tool.toolResult
-              content += `结果${resultTimeStr}:\n${truncated}\n`
-            }
-            content += '\n'
-          }
-
-          const title = isMultiPart 
-            ? `🔧 使用工具汇总 (${currentIndex + 1}-${endIndex}/${totalTools})`
-            : `🔧 使用工具汇总 (${totalTools}个)`
-          
-          messages.push({ title, content: content.trim() })
-        } else {
-          let content = ''
-          for (let i = 0; i < toolsInThisMessage.length; i++) {
-            const tool = toolsInThisMessage[i]
-            const globalIndex = currentIndex + i + 1
-            content += `**[${globalIndex}] ${tool.toolName}**\n`
-            content += `调用: ${this.formatTime(tool.useTime)}\n`
-            
-            if (tool.toolInput) {
-              let inputStr = ''
-              if (typeof tool.toolInput === 'string') {
-                inputStr = tool.toolInput
-              } else {
-                inputStr = JSON.stringify(tool.toolInput, null, 2)
-              }
-              if (inputStr.length > 300) {
-                inputStr = inputStr.slice(0, 300) + '\n... (已截断)'
-              }
-              content += `\`\`\`\n${inputStr}\n\`\`\`\n`
-            }
-            
-            if (tool.toolResult) {
-              const resultTimeStr = tool.resultTime ? ` (${this.formatTime(tool.resultTime)})` : ''
-              const truncated = tool.toolResult.length > 200 
-                ? tool.toolResult.slice(0, 200) + '\n... (已截断)' 
-                : tool.toolResult
-              content += `📤 结果${resultTimeStr}:\n\`\`\`\n${truncated}\n\`\`\`\n`
-            }
-            content += '\n'
-          }
-
-          const title = isMultiPart 
-            ? `🔧 使用工具汇总 (${currentIndex + 1}-${endIndex}/${totalTools})`
-            : `🔧 使用工具汇总 (${totalTools}个)`
-          
-          messages.push({ title, content: content.trim() })
-        }
-
-        currentIndex = endIndex
-        partNumber++
-      }
-    }
-
-    return messages
   }
 
   /** HTML 转义 */
@@ -963,7 +1042,6 @@ export class Engine {
     }
 
     const startTime = Date.now()
-    let streamingController: StreamingController | null = null
     let accumulatedText = '' // 累积文本
     let costUSD: number | undefined // 成本（美元）
     let inputTokens: number | undefined // 输入 token 数
@@ -974,14 +1052,17 @@ export class Engine {
     // 记录最近的对话上下文（用于 outbox 发送）
     this.lastChatContext = { platform: msg.platform, chatId: msg.chatId }
     this.persistLastChatContext()
+    // 设置当前活跃的 chatKey（用于生成独立 outbox 目录）
+    this.activeChatKey = chatKey
+
+    // 设置环境变量，让 agent 执行的命令可以获取当前对话上下文
+    process.env.PTRS_CHAT_ID = msg.chatId
+    process.env.PTRS_PLATFORM = msg.platform
+    process.env.PTRS_CHAT_KEY = chatKey
 
     try {
-      // 如果支持流式发送，初始化流式控制器
-      if (platform.sendStreaming) {
-        streamingController = await platform.sendStreaming(msg.chatId, { parseMode: 'Markdown' })
-      }
-
       // 调用 Agent（传递附件）
+      // 注意：不再使用流式控制器，text 消息通过 handleAgentEvent 单条发送
       const result = await agent.chat(
         msg.content,
         session.agentSessionId,
@@ -1002,7 +1083,7 @@ export class Engine {
             if (event.inputTokens !== undefined) inputTokens = event.inputTokens
             if (event.outputTokens !== undefined) outputTokens = event.outputTokens
           }
-          await this.handleAgentEvent(platform, msg.chatId, event, streamingController, accumulatedText)
+          await this.handleAgentEvent(platform, msg.chatId, event, null, accumulatedText)
         },
         msg.attachments
       )
@@ -1010,54 +1091,14 @@ export class Engine {
       // 检查是否被用户停止
       if (!this.activeChats.has(chatKey)) {
         logger.info('Chat was stopped by user, skipping result', { chatId: msg.chatId })
-        // 发送停止确认
-        if (streamingController) {
-          await streamingController.end()
-        }
         return
       }
 
       // 更新会话
       this.sessions.setAgentSessionId(msg.platform, msg.chatId, result.sessionId)
 
-      // 发送最终结果并结束流式消息
-      const finalText = result.result || accumulatedText
-      logger.debug('Agent result', { result: finalText?.slice(0, 100), length: finalText?.length })
-
-      // 构建价格用量信息（显示在消息左下角），为0时不显示
-      const hasCost = costUSD !== undefined && costUSD > 0
-      const hasTokens = inputTokens !== undefined || outputTokens !== undefined
-      let costInfo = ''
-      if (hasCost || hasTokens) {
-        const parts: string[] = []
-        if (hasTokens) {
-          const total = (inputTokens || 0) + (outputTokens || 0)
-          parts.push(`📝 ${total.toLocaleString()} tokens`)
-        }
-        if (hasCost) {
-          parts.push(`💰 $${costUSD!.toFixed(4)}`)
-        }
-        costInfo = `\n\n---\n${parts.join(' · ')}`
-      }
-
-      if (finalText && streamingController) {
-        // 流式模式：更新最终文本然后结束（end() 会删除进度消息并发送结果）
-        await streamingController.update(finalText + costInfo)
-        await streamingController.end()
-      } else if (finalText) {
-        // 非流式模式，直接发送结果
-        await platform.send(msg.chatId, finalText + costInfo, { parseMode: 'Markdown' })
-      } else {
-        logger.warn('Empty result from agent')
-        // 空结果也回复给 IM
-        const emptyMsg = '⚠️ Agent 返回了空结果，请稍后重试或换个方式提问'
-        if (streamingController) {
-          await streamingController.update(emptyMsg)
-          await streamingController.end()
-        } else {
-          await platform.send(msg.chatId, emptyMsg)
-        }
-      }
+      // 记录 sessionId 到 chatContext 的映射（用于并发场景下 outbox 路由）
+      this.sessionToChatContext.set(result.sessionId, { platform: msg.platform, chatId: msg.chatId })
 
       // 移除表情反应
       if (platform.unreact && msg.messageId) {
@@ -1077,12 +1118,7 @@ export class Engine {
       const errMsg = error instanceof Error ? error.message : String(error)
       logger.error('Agent error', { chatId: msg.chatId, error: errMsg })
       try {
-        if (streamingController) {
-          await streamingController.update(`❌ 错误: ${errMsg}`)
-          await streamingController.end()
-        } else {
-          await platform.send(msg.chatId, `❌ 错误: ${errMsg}`)
-        }
+        await platform.send(msg.chatId, `❌ 错误: ${errMsg}`)
       } catch (sendErr) {
         logger.error('Failed to send error message', { error: String(sendErr) })
       }
@@ -1624,21 +1660,71 @@ export class Engine {
     this.processOutboxFiles()
 
     try {
-      this.outboxWatcher = watch(this.outboxDir, (_event, filename) => {
+      // 使用 recursive: true 递归监控子目录（Windows/macOS 支持，Linux 需要轮询）
+      this.outboxWatcher = watch(this.outboxDir, { recursive: true }, (_event, filename) => {
         if (filename && filename.endsWith('.json')) {
           // 延迟处理，确保文件写入完成
           setTimeout(() => this.processOutboxFiles(), 100)
         }
       })
-      logger.debug('Outbox watcher started', { dir: this.outboxDir })
+      logger.debug('Outbox watcher started', { dir: this.outboxDir, recursive: true })
     } catch (error) {
       logger.error('Failed to start outbox watcher', { error: String(error) })
+    }
+  }
+
+  /** 安全解析 outbox JSON，处理 Windows 路径中的单反斜杠问题 */
+  private parseOutboxJson(content: string): { image?: string; file?: string; caption?: string; targetChat?: { platform: string; chatId: string }; sessionId?: string } | null {
+    // 第一步：修复 bash echo 导致的转义序列问题
+    // bash 会把 \t 解释为制表符，\n 解释为换行符，需要恢复为 \t、\n 形式
+    const normalizedContent = content
+      .replace(/\t/g, '\\t')  // 制表符 -> \t
+      .replace(/\n/g, '\\n')  // 换行符 -> \n
+      .replace(/\r/g, '\\r')  // 回车符 -> \r
+
+    // 第二步：尝试标准 JSON 解析
+    try {
+      return JSON.parse(normalizedContent) as { image?: string; file?: string; caption?: string; targetChat?: { platform: string; chatId: string }; sessionId?: string }
+    } catch {
+      // 解析失败，继续尝试修复 Windows 路径中的单反斜杠
+    }
+
+    // 第三步：修复 Windows 路径中的单反斜杠（只在 image/file 字段值中）
+    try {
+      const fixed = normalizedContent
+        // 先处理 image 字段
+        .replace(
+          /"image"\s*:\s*"([A-Za-z]:[\\/][^"]*?)"/g,
+          (match, path) => {
+            // 将路径中的单反斜杠转义为双反斜杠（JSON格式）
+            // 只转义后面不是JSON转义字符的反斜杠
+            const fixedPath = path.replace(/\\(?![\\"/bfnrt])/g, '\\\\')
+            return `"image":"${fixedPath}"`
+          }
+        )
+        // 再处理 file 字段
+        .replace(
+          /"file"\s*:\s*"([A-Za-z]:[\\/][^"]*?)"/g,
+          (match, path) => {
+            const fixedPath = path.replace(/\\(?![\\"/bfnrt])/g, '\\\\')
+            return `"file":"${fixedPath}"`
+          }
+        )
+
+      return JSON.parse(fixed) as { image?: string; file?: string; caption?: string; targetChat?: { platform: string; chatId: string }; sessionId?: string }
+    } catch (e) {
+      logger.error('Failed to parse outbox JSON even after fix attempt', {
+        content: content.substring(0, 100),
+        error: String(e)
+      })
+      return null
     }
   }
 
   /** 处理 outbox 目录中的文件 */
   private processOutboxFiles(): void {
     try {
+      // 先处理基础目录下的 json 文件（向后兼容，使用 lastChatContext）
       const files = readdirSync(this.outboxDir).filter(f => f.endsWith('.json')).sort()
       for (const file of files) {
         // 跳过正在处理的文件
@@ -1648,7 +1734,13 @@ export class Engine {
         const filePath = join(this.outboxDir, file)
         try {
           const content = readFileSync(filePath, 'utf-8')
-          const data = JSON.parse(content) as { image?: string; file?: string; caption?: string }
+          const data = this.parseOutboxJson(content)
+          if (!data) {
+            logger.error('Failed to parse outbox JSON', { file })
+            try { unlinkSync(filePath) } catch { /* ignore */ }
+            this.outboxProcessing.delete(file)
+            continue
+          }
 
           this.handleOutboxItem(data).then(() => {
             try { unlinkSync(filePath) } catch { /* ignore */ }
@@ -1664,19 +1756,91 @@ export class Engine {
           this.outboxProcessing.delete(file)
         }
       }
+
+      // 再处理子目录下的 json 文件（chatKey 从目录名推断）
+      const subdirs = readdirSync(this.outboxDir, { withFileTypes: true })
+        .filter(d => d.isDirectory())
+        .map(d => d.name)
+
+      for (const subdir of subdirs) {
+        // 从目录名恢复 chatKey（将 _ 替换回 :）
+        // 注意：这是一个简化处理，可能有冲突，但用于路由足够了
+        const chatKey = this.parseChatKeyFromDirName(subdir)
+        const subPath = join(this.outboxDir, subdir)
+        const subFiles = readdirSync(subPath).filter(f => f.endsWith('.json')).sort()
+
+        for (const file of subFiles) {
+          const fileKey = `${subdir}/${file}`
+          if (this.outboxProcessing.has(fileKey)) continue
+          this.outboxProcessing.add(fileKey)
+
+          const filePath = join(subPath, file)
+          try {
+            const content = readFileSync(filePath, 'utf-8')
+            const data = this.parseOutboxJson(content)
+            if (!data) {
+              logger.error('Failed to parse outbox JSON', { file: fileKey })
+              try { unlinkSync(filePath) } catch { /* ignore */ }
+              this.outboxProcessing.delete(fileKey)
+              continue
+            }
+
+            // 使用目录名推断的 chatKey
+            this.handleOutboxItem(data, chatKey).then(() => {
+              try { unlinkSync(filePath) } catch { /* ignore */ }
+            }).catch(error => {
+              logger.error('Failed to process outbox item', { file: fileKey, error: String(error) })
+              try { unlinkSync(filePath) } catch { /* ignore */ }
+            }).finally(() => {
+              this.outboxProcessing.delete(fileKey)
+            })
+          } catch (error) {
+            logger.error('Failed to read outbox file', { file: fileKey, error: String(error) })
+            try { unlinkSync(filePath) } catch { /* ignore */ }
+            this.outboxProcessing.delete(fileKey)
+          }
+        }
+      }
     } catch (error) {
       logger.error('Failed to read outbox directory', { error: String(error) })
     }
   }
 
+  /** 从目录名解析 chatKey */
+  private parseChatKeyFromDirName(dirName: string): string | undefined {
+    // 目录名格式: platform_chatId
+    // 需要恢复为 platform:chatId
+    // 找到第一个下划线，分割 platform 和 chatId
+    const idx = dirName.indexOf('_')
+    if (idx === -1) return undefined
+    const platform = dirName.substring(0, idx)
+    const chatId = dirName.substring(idx + 1)
+    return `${platform}:${chatId}`
+  }
+
   /** 处理单个 outbox 项目 */
-  private async handleOutboxItem(data: { image?: string; file?: string; caption?: string }): Promise<void> {
-    if (!this.lastChatContext) {
+  private async handleOutboxItem(data: { image?: string; file?: string; caption?: string; targetChat?: { platform: string; chatId: string }; sessionId?: string }, chatKeyFromDir?: string): Promise<void> {
+    // 优先级: targetChat > chatKeyFromDir > sessionId映射 > lastChatContext
+    let targetContext = data.targetChat
+    if (!targetContext && chatKeyFromDir) {
+      // 从 chatKey 解析 platform 和 chatId
+      const idx = chatKeyFromDir.indexOf(':')
+      if (idx !== -1) {
+        targetContext = { platform: chatKeyFromDir.substring(0, idx), chatId: chatKeyFromDir.substring(idx + 1) }
+      }
+    }
+    if (!targetContext && data.sessionId) {
+      targetContext = this.sessionToChatContext.get(data.sessionId)
+    }
+    if (!targetContext) {
+      targetContext = this.lastChatContext
+    }
+    if (!targetContext) {
       logger.warn('No chat context for outbox item, skipping')
       return
     }
 
-    const { platform: platformName, chatId } = this.lastChatContext
+    const { platform: platformName, chatId } = targetContext
     const platform = this.platforms.get(platformName)
     if (!platform) {
       logger.warn('Platform not found for outbox item', { platform: platformName })
@@ -1712,9 +1876,29 @@ export class Engine {
     }
   }
 
-  /** 获取 outbox 目录路径（供外部使用） */
+  /** 获取 outbox 基础目录路径（供外部使用） */
   getOutboxDir(): string {
     return this.outboxDir
+  }
+
+  /** 获取特定对话的 outbox 目录路径
+   * @param chatKey 格式为 "platform:chatId"，如 "telegram:-100xxx"
+   * @returns 对话专属的 outbox 目录路径
+   */
+  getChatOutboxDir(chatKey?: string): string {
+    const key = chatKey || this.activeChatKey
+    if (!key) {
+      // 没有活跃对话时返回基础目录（向后兼容）
+      return this.outboxDir
+    }
+    // 将 chatKey 转换为安全的目录名（替换特殊字符）
+    const safeKey = key.replace(/[:]/g, '_').replace(/[^a-zA-Z0-9_-]/g, '_')
+    const chatOutboxDir = join(this.outboxDir, safeKey)
+    // 确保目录存在
+    if (!existsSync(chatOutboxDir)) {
+      mkdirSync(chatOutboxDir, { recursive: true })
+    }
+    return chatOutboxDir
   }
 
   /** 持久化 lastChatContext 到磁盘 */
@@ -1769,13 +1953,15 @@ export class Engine {
       try {
         const body: SendRequest = JSON.parse(Buffer.concat(chunks).toString())
 
-        if (!this.lastChatContext) {
+        // 优先使用 targetChat，否则 fallback 到 lastChatContext
+        const targetContext = body.targetChat || this.lastChatContext
+        if (!targetContext) {
           res.writeHead(400, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify({ error: 'no active chat' }))
           return
         }
 
-        const { platform: platformName, chatId } = this.lastChatContext
+        const { platform: platformName, chatId } = targetContext
         const platform = this.platforms.get(platformName)
         if (!platform) {
           res.writeHead(500, { 'Content-Type': 'application/json' })

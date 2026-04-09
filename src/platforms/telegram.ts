@@ -111,6 +111,50 @@ const TG_LIMITS = {
   EDIT_WINDOW_MS: 60000,
 } as const
 
+/** 重试配置 */
+const RETRY_CONFIG = {
+  MAX_RETRIES: 3,          // 最大重试次数
+  BASE_DELAY_MS: 1000,     // 基础延迟（毫秒）
+  MAX_DELAY_MS: 5000,      // 最大延迟
+  DELETE_RETRIES: 5,       // 删除消息重试次数（必须成功）
+} as const
+
+/** 带指数退避的重试函数 */
+async function withRetry<T>(
+  fn: () => Promise<T>,
+  maxRetries: number = RETRY_CONFIG.MAX_RETRIES,
+  operationName: string = 'operation'
+): Promise<T> {
+  let lastError: Error | undefined
+
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn()
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error(String(error))
+      const isLastAttempt = attempt === maxRetries
+
+      if (isLastAttempt) {
+        logger.warn(`${operationName} failed after ${maxRetries} attempts`, { error: lastError.message })
+        throw lastError
+      }
+
+      // 指数退避延迟
+      const delay = Math.min(
+        RETRY_CONFIG.BASE_DELAY_MS * Math.pow(2, attempt - 1),
+        RETRY_CONFIG.MAX_DELAY_MS
+      )
+      logger.debug(`${operationName} attempt ${attempt} failed, retrying in ${delay}ms`, {
+        error: lastError.message,
+        nextAttempt: attempt + 1
+      })
+      await new Promise(resolve => setTimeout(resolve, delay))
+    }
+  }
+
+  throw lastError
+}
+
 /** Telegram 流式消息控制器 - 支持逐字效果和多消息 */
 class TelegramStreamingController implements StreamingController {
   private bot: Bot
@@ -697,18 +741,25 @@ export class TelegramPlatform implements Platform {
   /** 发送消息，返回 messageId */
   async send(chatId: string, text: string, options?: SendOptions): Promise<string> {
     const { chatId: realChatId, threadId } = this.parseChatId(chatId)
+
     try {
-      const inlineKb = this.buildInlineKeyboard(options?.inlineKeyboard)
-      const result = await this.bot.api.sendMessage(realChatId, text, {
-        parse_mode: options?.parseMode === 'text' ? undefined : options?.parseMode,
-        reply_to_message_id: options?.replyTo ? Number(options.replyTo) : undefined,
-        reply_markup: this.getReplyMarkup(realChatId, inlineKb),
-        message_thread_id: threadId,
-      })
-      return String(result.message_id)
+      return await withRetry(
+        async () => {
+          const inlineKb = this.buildInlineKeyboard(options?.inlineKeyboard)
+          const result = await this.bot.api.sendMessage(realChatId, text, {
+            parse_mode: options?.parseMode === 'text' ? undefined : options?.parseMode,
+            reply_to_message_id: options?.replyTo ? Number(options.replyTo) : undefined,
+            reply_markup: this.getReplyMarkup(realChatId, inlineKb),
+            message_thread_id: threadId,
+          })
+          return String(result.message_id)
+        },
+        RETRY_CONFIG.MAX_RETRIES,
+        'sendMessage'
+      )
     } catch (error) {
-      logger.error('Error sending Telegram message', { chatId: realChatId, error: String(error) })
-      // 如果 Markdown 解析失败，尝试发送纯文本
+      logger.error('Error sending Telegram message after retries', { chatId: realChatId, error: String(error) })
+      // 如果 Markdown 解析失败，尝试发送纯文本（最后一次尝试）
       if (options?.parseMode === 'Markdown') {
         try {
           const inlineKb = this.buildInlineKeyboard(options?.inlineKeyboard)
@@ -729,35 +780,77 @@ export class TelegramPlatform implements Platform {
   /** 发送可折叠消息（使用 Telegram 的 expandable blockquote），返回 messageId */
   async sendCollapsible(chatId: string, title: string, content: string, options?: SendOptions): Promise<string> {
     const { chatId: realChatId, threadId } = this.parseChatId(chatId)
-    try {
-      // 使用 HTML 格式，包含可折叠引用块（content 需要转义）
-      const htmlContent = `<b>${this.escapeHtml(title)}</b>\n<blockquote expandable>${this.escapeHtml(content)}</blockquote>`
-      const inlineKb = this.buildInlineKeyboard(options?.inlineKeyboard)
-      logger.debug('Sending collapsible message', { chatId: realChatId, title, contentLength: content.length })
-      const result = await this.bot.api.sendMessage(realChatId, htmlContent, {
-        parse_mode: 'HTML',
-        reply_to_message_id: options?.replyTo ? Number(options?.replyTo) : undefined,
-        reply_markup: inlineKb,
-        message_thread_id: threadId,
+
+    // 预先转义 title 和 content
+    const escapedTitle = this.escapeHtml(title)
+    let escapedContent = this.escapeHtml(content)
+
+    // 计算 HTML 标签占用的固定长度
+    // <b></b>\n<blockquote expandable></blockquote> = 7 + 1 + 36 = 44 字符
+    const fixedOverhead = 44
+    const maxLength = TG_LIMITS.MAX_MESSAGE_LENGTH - fixedOverhead - escapedTitle.length
+
+    // 如果转义后的内容超长，截断它
+    if (escapedContent.length > maxLength) {
+      logger.debug('Collapsible content too long after escape, truncating', {
+        originalLen: content.length,
+        escapedLen: escapedContent.length,
+        maxAllowed: maxLength
       })
-      return String(result.message_id)
+      // 截断并添加省略号
+      escapedContent = escapedContent.slice(0, maxLength - 3) + '...'
+    }
+
+    try {
+      return await withRetry(
+        async () => {
+          // 使用 HTML 格式，包含可折叠引用块
+          const htmlContent = `<b>${escapedTitle}</b>\n<blockquote expandable>${escapedContent}</blockquote>`
+          const inlineKb = this.buildInlineKeyboard(options?.inlineKeyboard)
+          logger.debug('Sending collapsible message', { chatId: realChatId, title, contentLength: content.length })
+          const result = await this.bot.api.sendMessage(realChatId, htmlContent, {
+            parse_mode: 'HTML',
+            reply_to_message_id: options?.replyTo ? Number(options?.replyTo) : undefined,
+            reply_markup: inlineKb,
+            message_thread_id: threadId,
+          })
+          return String(result.message_id)
+        },
+        RETRY_CONFIG.MAX_RETRIES,
+        'sendCollapsible'
+      )
     } catch (error) {
-      logger.error('Error sending collapsible Telegram message', { chatId: realChatId, title, error: String(error), contentPreview: content.slice(0, 200) })
-      // 降级：发送普通消息
-      const result = await this.send(chatId, `${title}\n${content}`, options)
-      // 普通 send 不返回 messageId，返回空字符串
+      // tool/think 类型消息发送失败时不降级为纯文本，直接忽略
+      logger.warn('Collapsible message failed after retries, skipping (tool/think message)', {
+        chatId: realChatId,
+        title,
+        error: String(error)
+      })
       return ''
     }
   }
 
-  /** 删除消息 */
+  /** 删除消息（必须成功，多次重试） */
   async deleteMessage(chatId: string, messageId: string): Promise<void> {
     const { chatId: realChatId } = this.parseChatId(chatId)
+
     try {
-      await this.bot.api.deleteMessage(realChatId, Number(messageId))
-      logger.debug('Message deleted', { chatId: realChatId, messageId })
+      await withRetry(
+        async () => {
+          await this.bot.api.deleteMessage(realChatId, Number(messageId))
+          logger.debug('Message deleted', { chatId: realChatId, messageId })
+        },
+        RETRY_CONFIG.DELETE_RETRIES, // 删除消息使用更多重试次数
+        'deleteMessage'
+      )
     } catch (error) {
-      logger.error('Error deleting Telegram message', { chatId: realChatId, messageId, error: String(error) })
+      // 删除失败是严重问题，记录错误但不抛出（避免中断流程）
+      logger.error('Failed to delete message after all retries', {
+        chatId: realChatId,
+        messageId,
+        retries: RETRY_CONFIG.DELETE_RETRIES,
+        error: String(error)
+      })
     }
   }
 

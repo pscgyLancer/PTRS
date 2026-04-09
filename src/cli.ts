@@ -12,6 +12,7 @@ interface SendRequest {
   message?: string
   images?: Array<{ data: string; fileName: string; mimeType: string }>
   files?: Array<{ data: string; fileName: string; mimeType: string }>
+  targetChat?: { platform: string; chatId: string }
 }
 
 function getMimeType(ext: string): string {
@@ -30,6 +31,9 @@ function printUsage(): void {
   ptrs send [options] [message]
     --image <path>             发送图片（可多次）
     --file <path>              发送文件（可多次）
+    --caption <text>           图片/文件说明文字
+    --platform <name>          指定平台（如 telegram、feishu）
+    --chat-id <id>             指定聊天ID
     --stdin                    从 stdin 读取消息`)
 }
 
@@ -87,6 +91,9 @@ async function handleSend(args: string[]): Promise<void> {
   const files: SendRequest['files'] = []
   const messageParts: string[] = []
   let useStdin = false
+  let platform: string | undefined
+  let chatId: string | undefined
+  let caption: string | undefined
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]
@@ -103,6 +110,12 @@ async function handleSend(args: string[]): Promise<void> {
       }
     } else if (arg === '--stdin') {
       useStdin = true
+    } else if (arg === '--platform' && i + 1 < args.length) {
+      platform = args[++i]
+    } else if (arg === '--chat-id' && i + 1 < args.length) {
+      chatId = args[++i]
+    } else if ((arg === '--caption' || arg === '-caption') && i + 1 < args.length) {
+      caption = args[++i]
     } else {
       messageParts.push(arg)
     }
@@ -112,10 +125,14 @@ async function handleSend(args: string[]): Promise<void> {
     messageParts.push(await readStdin())
   }
 
-  const message = messageParts.join(' ').trim()
+  // 优先使用 caption，否则使用 messageParts
+  const message = caption || messageParts.join(' ').trim()
   if (message) body.message = message
   if (images.length) body.images = images
   if (files.length) body.files = files
+  if (platform && chatId) {
+    body.targetChat = { platform, chatId }
+  }
 
   if (!body.message && !body.images && !body.files) {
     console.error('请提供消息内容、图片或文件')
