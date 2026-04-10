@@ -495,32 +495,37 @@ export class Engine {
     }
   }
 
-  /** 思考记录（带时间戳和消息ID） */
-  private thinkingRecords: Array<{ content: string; time: Date; messageId?: string }> = []
-  /** 工具调用记录（tool_use + tool_result 配对，带时间戳和消息ID） */
-  private toolRecords: Array<{
-    toolName: string
-    toolInput: unknown
-    toolResult?: string
-    useTime: Date
-    resultTime?: Date
-    messageId?: string
-  }> = []
-  /** 文本消息记录（用于跟踪已发送的文本消息） */
-  private textRecords: Array<{ content: string; messageId: string }> = []
+  // ============== 统一消息状态 ==============
+  /** 统一消息状态（整合 thinking/tool/text 为一条持续编辑的消息） */
+  private unifiedState = {
+    thinkingContent: '',
+    thinkingStartTime: undefined as Date | undefined,
+    currentTool: undefined as { name: string; description: string; input?: string } | undefined,
+    completedTools: [] as Array<{ name: string; description: string; input?: string; result?: string }>,
+    textContent: '',
+    messageId: undefined as string | undefined,
+  }
   /** 当前对话的chatId（用于验证消息归属） */
   private auxMessageChatId?: string
   /** 是否已发送过最终消息（防止重复发送） */
   private hasSentFinal = false
-  /** 当前累积的文本片段（用于检测新增内容） */
-  private currentTextChunk = ''
+  /** 编辑操作的 Promise 链（用于串行化并发编辑） */
+  private editPromiseChain = Promise.resolve()
+  /** 节流定时器 */
+  private editThrottleTimer?: NodeJS.Timeout
+  /** 是否有待处理的编辑 */
+  private hasPendingEdit = false
+  /** 上次编辑时间（用于节流） */
+  private lastEditTime = 0
+  /** 编辑节流间隔（ms） */
+  private readonly EDIT_THROTTLE_INTERVAL = 150
 
   /** 处理 Agent 事件 */
   private async handleAgentEvent(
     platform: Platform,
     chatId: string,
     event: AgentEvent,
-    streamingController: StreamingController | null,
+    _streamingController: StreamingController | null,
     accumulatedText: string
   ): Promise<void> {
     // 验证chatId是否变化（新对话开始时重置）
@@ -531,82 +536,84 @@ export class Engine {
 
     switch (event.type) {
       case 'text':
-        // 文本消息 - 立即单条发送，不汇总不撤回
+        // 文本消息 - 追加到统一状态的文本区域
         if (accumulatedText) {
-          // 直接发送完整累积文本（Agent 返回的是增量，引擎已累积为完整文本）
-          // 但为了按顺序发送，我们需要检测新增内容
-          const newContent = accumulatedText.slice(this.currentTextChunk.length)
-          if (newContent.trim()) {
-            await platform.send(chatId, newContent.trim(), { parseMode: 'Markdown' })
-            this.currentTextChunk = accumulatedText
-          }
+          this.unifiedState.textContent = accumulatedText
+          await this.editOrSend(platform, chatId)
         }
         break
 
       case 'thinking':
-        // 思考过程 - 立即发送单条消息
+        // 思考过程 - 追加到统一状态的 thinking 区域
         if (event.content) {
           logger.debug('Thinking', { preview: event.content.slice(0, 100) })
-          const thinkingMsg = this.formatThinkingMessage(event.content, platform.name)
-          let messageId = ''
-          if (platform.sendCollapsible) {
-            messageId = await platform.sendCollapsible(chatId, thinkingMsg.title, thinkingMsg.content, { parseMode: 'Markdown' })
-          } else {
-            messageId = await platform.send(chatId, `💭 *思考过程*\n\n${event.content.slice(0, 200)}...`, { parseMode: 'Markdown' })
+          // 记录开始时间（首次 thinking）
+          if (!this.unifiedState.thinkingStartTime) {
+            this.unifiedState.thinkingStartTime = new Date()
           }
-          this.thinkingRecords.push({ content: event.content, time: new Date(), messageId })
+          // 追加 thinking 内容（多段 thinking 可能分多次到达）
+          if (this.unifiedState.thinkingContent) {
+            this.unifiedState.thinkingContent += '\n\n' + event.content
+          } else {
+            this.unifiedState.thinkingContent = event.content
+          }
+          await this.editOrSend(platform, chatId)
         }
         break
 
       case 'tool_use':
-        // 工具调用 - 只记录，不立即发送（等待 tool_result 一起显示）
-        logger.debug('Tool use recorded', { tool: event.toolName, input: event.toolInput })
+        // 工具调用 - 设置当前正在执行的工具
+        logger.debug('Tool use', { tool: event.toolName, input: event.toolInput })
         if (event.toolName) {
-          this.toolRecords.push({
-            toolName: event.toolName,
-            toolInput: event.toolInput,
-            useTime: new Date()
-          })
+          // 提取 description（如果有）
+          let description = ''
+          let inputStr = ''
+          if (event.toolInput && typeof event.toolInput === 'object') {
+            const input = event.toolInput as Record<string, unknown>
+            if (input.description && typeof input.description === 'string') {
+              description = input.description
+            }
+            try {
+              inputStr = JSON.stringify(event.toolInput, null, 2)
+            } catch {
+              inputStr = String(event.toolInput)
+            }
+          } else if (event.toolInput) {
+            inputStr = String(event.toolInput)
+          }
+          
+          this.unifiedState.currentTool = {
+            name: event.toolName,
+            description,
+            input: inputStr,
+          }
+          await this.editOrSend(platform, chatId)
         }
         break
 
       case 'tool_result':
-        // 工具结果 - 找到对应的 tool_use，一起发送单条消息
-        if (event.toolResult || event.content) {
+        // 工具结果 - 将当前工具移入 completedTools
+        if (this.unifiedState.currentTool) {
           const result = String(event.toolResult || event.content || '').trim()
-          if (!result) {
-            logger.debug('Empty tool result, skipping')
-            break
-          }
-          logger.debug('Tool result received', { preview: result.slice(0, 100) })
           
-          // 找到最后一个没有结果的 tool 记录
-          const lastTool = this.toolRecords[this.toolRecords.length - 1]
-          if (!lastTool || lastTool.toolResult !== undefined) {
-            logger.warn('No matching tool_use for tool_result', { toolName: event.toolName })
-            break
-          }
+          // 移入已完成列表
+          this.unifiedState.completedTools.push({
+            ...this.unifiedState.currentTool,
+            result: result || undefined,
+          })
           
-          // 更新记录
-          lastTool.toolResult = result
-          lastTool.resultTime = new Date()
+          // 清空当前工具
+          this.unifiedState.currentTool = undefined
           
-          // 发送单条消息（tool_use + tool_result）
-          const toolMsg = this.formatSingleToolMessage(lastTool, platform.name)
-          let messageId = ''
-          if (platform.sendCollapsible) {
-            messageId = await platform.sendCollapsible(chatId, toolMsg.title, toolMsg.content, { parseMode: 'Markdown' })
-          } else {
-            messageId = await platform.send(chatId, toolMsg.content, { parseMode: 'Markdown' })
-          }
-          lastTool.messageId = messageId
+          await this.editOrSend(platform, chatId)
+        } else {
+          logger.warn('Tool result received but no current tool', { toolName: event.toolName })
         }
         break
 
       case 'permission_request':
-        // 权限请求 - 直接处理
+        // 权限请求 - 直接处理（在 createPermissionHandler 中）
         logger.info('Permission request', { requestId: event.requestId, tool: event.toolName })
-        // 权限请求已在 createPermissionHandler 中处理
         break
 
       case 'error':
@@ -617,257 +624,391 @@ export class Engine {
         break
 
       case 'done':
-        // 最终消息：发送成本信息（作为 text 消息），撤回 think/tool 单条消息，发送汇总
+        // 最终消息：编辑统一消息为最终版本，发送工具汇总
         if (!this.hasSentFinal) {
           this.hasSentFinal = true
-          // 先发送成本信息作为 text 消息
-          if (event.costUSD !== undefined || event.inputTokens !== undefined || event.outputTokens !== undefined) {
-            const costInfo = this.formatCostInfo(event.costUSD, event.inputTokens, event.outputTokens)
-            if (costInfo) {
-              await platform.send(chatId, costInfo, { parseMode: 'Markdown' })
-            }
+          // 清除待处理的节流定时器
+          if (this.editThrottleTimer) {
+            clearTimeout(this.editThrottleTimer)
+            this.editThrottleTimer = undefined
           }
+          // 等待所有排队中的编辑完成
+          await this.editPromiseChain
           await this.sendFinalSummaryMessage(platform, chatId, event)
         }
         break
     }
   }
 
-  /** 重置辅助消息状态 */
+  /** 重置统一消息状态 */
   private resetAuxState(): void {
-    this.thinkingRecords = []
-    this.toolRecords = []
+    this.unifiedState = {
+      thinkingContent: '',
+      thinkingStartTime: undefined,
+      currentTool: undefined,
+      completedTools: [],
+      textContent: '',
+      messageId: undefined,
+    }
     this.auxMessageChatId = undefined
     this.hasSentFinal = false
-    this.currentTextChunk = ''
+    // 清理节流定时器
+    if (this.editThrottleTimer) {
+      clearTimeout(this.editThrottleTimer)
+      this.editThrottleTimer = undefined
+    }
+    this.hasPendingEdit = false
+    this.lastEditTime = 0
+    // 注意：不要重置 editPromiseChain，让旧链自然结束
+    // 由于 hasSentFinal 保护，链上的旧任务即使执行也会立即 return
   }
 
-  /** 发送最终汇总消息（撤回单条，发送汇总） */
-  private async sendFinalSummaryMessage(platform: Platform, chatId: string, event: AgentEvent): Promise<void> {
-    // 1. 撤回所有单条消息（think + tool，不含 text）
-    await this.deleteAllAuxMessages(platform, chatId)
+  /** 构建统一消息的 HTML 内容（Telegram） */
+  private buildUnifiedHtml(): string {
+    const parts: string[] = []
     
-    // 2. 发送汇总消息
-    await this.sendSummaryMessages(platform, chatId, event)
+    // 区域1: thinking（可折叠 blockquote）
+    if (this.unifiedState.thinkingContent) {
+      const elapsedSec = this.unifiedState.thinkingStartTime
+        ? Math.floor((Date.now() - this.unifiedState.thinkingStartTime.getTime()) / 1000)
+        : 0
+      const escapedThinking = this.escapeHtml(this.unifiedState.thinkingContent)
+      // 限制 thinking 长度，为其他区域预留空间
+      const maxThinkingLen = 1500
+      const truncatedThinking = escapedThinking.length > maxThinkingLen
+        ? escapedThinking.slice(0, maxThinkingLen) + '...'
+        : escapedThinking
+      parts.push(`<blockquote expandable>💭 思考过程 (${elapsedSec}s)\n${truncatedThinking}</blockquote>\n\n`)
+    }
+    
+    // 区域2: 当前正在执行的工具（单条）
+    if (this.unifiedState.currentTool) {
+      const tool = this.unifiedState.currentTool
+      const desc = tool.description ? ` - ${this.escapeHtml(tool.description)}` : ''
+      parts.push(`⏳ ${this.escapeHtml(tool.name)}${desc}\n\n`)
+    }
+    
+    // 区域3: 文本内容
+    if (this.unifiedState.textContent) {
+      parts.push(this.escapeHtml(this.unifiedState.textContent))
+    }
+    
+    let result = parts.join('').trim()
+    
+    // 确保不超过 Telegram 消息长度限制（4096 字符，预留安全边距）
+    const MAX_LENGTH = 4000
+    if (result.length > MAX_LENGTH) {
+      result = result.slice(0, MAX_LENGTH) + '...'
+    }
+    
+    return result || '...'
+  }
+
+  /** 构建统一消息的飞书卡片 JSON */
+  private buildUnifiedCard(): string {
+    const elements: Record<string, unknown>[] = []
+    
+    // 区域1: thinking（可折叠面板）
+    if (this.unifiedState.thinkingContent) {
+      const elapsedSec = this.unifiedState.thinkingStartTime
+        ? Math.floor((Date.now() - this.unifiedState.thinkingStartTime.getTime()) / 1000)
+        : 0
+      // 限制 thinking 长度
+      const maxThinkingLen = 1500
+      const truncatedThinking = this.unifiedState.thinkingContent.length > maxThinkingLen
+        ? this.unifiedState.thinkingContent.slice(0, maxThinkingLen) + '...'
+        : this.unifiedState.thinkingContent
+      
+      elements.push({
+        tag: 'collapsible_panel',
+        header: {
+          title: { tag: 'plain_text', content: `💭 思考过程 (${elapsedSec}s)` },
+          icon: { tag: 'standard_icon', token: 'down-outlined' },
+          icon_position: 'right',
+        },
+        elements: [{ tag: 'markdown', content: truncatedThinking }],
+      })
+    }
+    
+    // 区域2: 当前正在执行的工具
+    if (this.unifiedState.currentTool) {
+      const tool = this.unifiedState.currentTool
+      const desc = tool.description ? ` - ${tool.description}` : ''
+      elements.push({ tag: 'markdown', content: `⏳ **${tool.name}**${desc}` })
+    }
+    
+    // 区域3: 文本内容
+    if (this.unifiedState.textContent) {
+      elements.push({ tag: 'markdown', content: this.unifiedState.textContent })
+    }
+    
+    // 如果没有任何内容，显示占位符
+    if (elements.length === 0) {
+      elements.push({ tag: 'markdown', content: '...' })
+    }
+    
+    return JSON.stringify({
+      schema: '2.0',
+      config: { wide_screen_mode: true },
+      body: { elements },
+    })
+  }
+
+  /** 核心方法：编辑或发送统一消息 */
+  private editOrSend(
+    platform: Platform,
+    chatId: string,
+    forceSend: boolean = false
+  ): Promise<void> {
+    // 如果平台不支持 editMessage，使用旧的分散发送模式
+    if (!platform.editMessage && !this.unifiedState.messageId) {
+      // 不支持 editMessage 且还没有消息ID，走旧的分散发送逻辑
+      return this.fallbackSend(platform, chatId)
+    }
+
+    // 使用 Promise 链串行化编辑操作
+    this.editPromiseChain = this.editPromiseChain.then(async () => {
+      // 在链内部开头增加保护：done 后不再编辑
+      if (this.hasSentFinal) return
+      try {
+        // 节流逻辑
+        const now = Date.now()
+        const timeSinceLastEdit = now - this.lastEditTime
+        
+        if (!forceSend && timeSinceLastEdit < this.EDIT_THROTTLE_INTERVAL) {
+          // 设置节流定时器
+          if (!this.editThrottleTimer) {
+            this.hasPendingEdit = true
+            this.editThrottleTimer = setTimeout(() => {
+              this.editThrottleTimer = undefined
+              if (this.hasPendingEdit) {
+                this.hasPendingEdit = false
+                this.editOrSend(platform, chatId).catch(err => {
+                  logger.debug('Throttled edit failed', { error: String(err) })
+                })
+              }
+            }, this.EDIT_THROTTLE_INTERVAL - timeSinceLastEdit)
+          }
+          return
+        }
+        
+        this.lastEditTime = Date.now()
+        this.hasPendingEdit = false
+        
+        // 构建消息内容
+        const content = platform.name === 'telegram' 
+          ? this.buildUnifiedHtml() 
+          : this.buildUnifiedCard()
+        
+        if (!this.unifiedState.messageId) {
+          // 首次发送
+          const options = platform.name === 'telegram'
+            ? { parseMode: 'HTML' as const }
+            : undefined
+          const messageId = await platform.send(chatId, content, options)
+          this.unifiedState.messageId = messageId
+          logger.debug('Unified message sent', { messageId })
+        } else {
+          // 编辑现有消息
+          if (platform.editMessage) {
+            const options = platform.name === 'telegram'
+              ? { parseMode: 'HTML' as const }
+              : undefined
+            await platform.editMessage(chatId, this.unifiedState.messageId, content, options)
+            logger.debug('Unified message edited', { messageId: this.unifiedState.messageId })
+          }
+        }
+      } catch (error) {
+        const errStr = String(error)
+        // 忽略 "not modified" 错误（内容未变化）
+        if (!errStr.includes('not modified') && !errStr.includes('Bad Request: message is not modified')) {
+          logger.error('Failed to edit/send unified message', { error: errStr })
+        }
+      }
+    })
+    return this.editPromiseChain
+  }
+
+  /** 降级发送方法（不支持 editMessage 的平台） */
+  private async fallbackSend(platform: Platform, chatId: string): Promise<void> {
+    // 飞书等平台使用流式发送控制器
+    if (platform.name === 'feishu' && platform.sendStreaming) {
+      // 流式发送由 processChat 中的 streamingController 处理
+      // 这里仅作为保底
+      return
+    }
+    
+    // 其他平台：发送普通文本
+    if (this.unifiedState.textContent) {
+      await platform.send(chatId, this.unifiedState.textContent, { parseMode: 'Markdown' })
+    }
+  }
+
+  /** 构建最终消息的 HTML 内容（done 时使用，不含工具行） */
+  private buildFinalHtml(costInfo?: string): string {
+    const parts: string[] = []
+    
+    // thinking 区域
+    if (this.unifiedState.thinkingContent) {
+      const elapsedSec = this.unifiedState.thinkingStartTime
+        ? Math.floor((Date.now() - this.unifiedState.thinkingStartTime.getTime()) / 1000)
+        : 0
+      const escapedThinking = this.escapeHtml(this.unifiedState.thinkingContent)
+      const maxThinkingLen = 1500
+      const truncatedThinking = escapedThinking.length > maxThinkingLen
+        ? escapedThinking.slice(0, maxThinkingLen) + '...'
+        : escapedThinking
+      parts.push(`<blockquote expandable>💭 思考过程 (${elapsedSec}s)\n${truncatedThinking}</blockquote>\n\n`)
+    }
+    
+    // 文本内容
+    if (this.unifiedState.textContent) {
+      parts.push(this.escapeHtml(this.unifiedState.textContent))
+    }
+    
+    // 成本信息
+    if (costInfo) {
+      parts.push(`\n\n---\n${costInfo}`)
+    }
+    
+    let result = parts.join('').trim()
+    
+    const MAX_LENGTH = 4000
+    if (result.length > MAX_LENGTH) {
+      result = result.slice(0, MAX_LENGTH) + '...'
+    }
+    
+    return result || '✅ 完成'
+  }
+
+  /** 构建最终消息的飞书卡片 JSON */
+  private buildFinalCard(costInfo?: string): string {
+    const elements: Record<string, unknown>[] = []
+    
+    // thinking 区域
+    if (this.unifiedState.thinkingContent) {
+      const elapsedSec = this.unifiedState.thinkingStartTime
+        ? Math.floor((Date.now() - this.unifiedState.thinkingStartTime.getTime()) / 1000)
+        : 0
+      const maxThinkingLen = 1500
+      const truncatedThinking = this.unifiedState.thinkingContent.length > maxThinkingLen
+        ? this.unifiedState.thinkingContent.slice(0, maxThinkingLen) + '...'
+        : this.unifiedState.thinkingContent
+      
+      elements.push({
+        tag: 'collapsible_panel',
+        header: {
+          title: { tag: 'plain_text', content: `💭 思考过程 (${elapsedSec}s)` },
+          icon: { tag: 'standard_icon', token: 'down-outlined' },
+          icon_position: 'right',
+        },
+        elements: [{ tag: 'markdown', content: truncatedThinking }],
+      })
+    }
+    
+    // 文本内容
+    if (this.unifiedState.textContent) {
+      elements.push({ tag: 'markdown', content: this.unifiedState.textContent })
+    }
+    
+    // 成本信息
+    if (costInfo) {
+      elements.push({ tag: 'hr' })
+      elements.push({ tag: 'markdown', content: costInfo })
+    }
+    
+    if (elements.length === 0) {
+      elements.push({ tag: 'markdown', content: '✅ 完成' })
+    }
+    
+    return JSON.stringify({
+      schema: '2.0',
+      config: { wide_screen_mode: true },
+      body: { elements },
+    })
+  }
+
+  /** 构建工具汇总消息 */
+  private buildToolSummaryContent(): string {
+    const tools = this.unifiedState.completedTools
+    if (tools.length === 0) return ''
+    
+    const lines: string[] = [`🔧 使用了 ${tools.length} 个工具\n`]
+    
+    for (let i = 0; i < tools.length; i++) {
+      const tool = tools[i]
+      const desc = tool.description ? ` - ${tool.description}` : ''
+      lines.push(`[${i + 1}] ${tool.name}${desc}`)
+      
+      if (tool.input) {
+        const truncatedInput = tool.input.length > 300
+          ? tool.input.slice(0, 300) + '...'
+          : tool.input
+        lines.push(`    输入: ${truncatedInput}`)
+      }
+      
+      if (tool.result) {
+        const truncatedResult = tool.result.length > 200
+          ? tool.result.slice(0, 200) + '...'
+          : tool.result
+        lines.push(`    结果: ${truncatedResult}`)
+      }
+      lines.push('')
+    }
+    
+    return lines.join('\n').trim()
+  }
+
+  /** 发送最终汇总消息（编辑统一消息为最终版本，发送工具汇总） */
+  private async sendFinalSummaryMessage(platform: Platform, chatId: string, event: AgentEvent): Promise<void> {
+    // 构建成本信息
+    const costInfo = this.formatCostInfo(event.costUSD, event.inputTokens, event.outputTokens)
+    
+    // 1. 编辑统一消息为最终版本（去掉工具行）
+    if (this.unifiedState.messageId && platform.editMessage) {
+      const finalContent = platform.name === 'telegram'
+        ? this.buildFinalHtml(costInfo)
+        : this.buildFinalCard(costInfo)
+      
+      const options = platform.name === 'telegram'
+        ? { parseMode: 'HTML' as const }
+        : undefined
+      
+      try {
+        await platform.editMessage(chatId, this.unifiedState.messageId, finalContent, options)
+        logger.debug('Unified message finalized', { messageId: this.unifiedState.messageId })
+      } catch (error) {
+        const errStr = String(error)
+        if (!errStr.includes('not modified')) {
+          logger.error('Failed to finalize unified message', { error: errStr })
+        }
+      }
+    } else if (!this.unifiedState.messageId) {
+      // 如果统一消息还没发送（例如只有 text），发送最终消息
+      const finalContent = platform.name === 'telegram'
+        ? this.buildFinalHtml(costInfo)
+        : this.buildFinalCard(costInfo)
+      
+      const options = platform.name === 'telegram'
+        ? { parseMode: 'HTML' as const }
+        : undefined
+      
+      await platform.send(chatId, finalContent, options)
+    }
+    
+    // 2. 如果有已完成的工具，发送工具汇总消息
+    const toolSummary = this.buildToolSummaryContent()
+    if (toolSummary) {
+      const title = `使用工具 (${this.unifiedState.completedTools.length}个)`
+      if (platform.sendCollapsible) {
+        await platform.sendCollapsible(chatId, title, toolSummary, { parseMode: 'text' })
+      } else {
+        await platform.send(chatId, `**${title}**\n\n${toolSummary}`, { parseMode: 'Markdown' })
+      }
+    }
     
     // 3. 清空记录
     this.resetAuxState()
-  }
-
-  /** 删除所有辅助消息（think + tool，不含 text） */
-  private async deleteAllAuxMessages(platform: Platform, chatId: string): Promise<void> {
-    if (!platform.deleteMessage) {
-      logger.debug('Platform does not support deleteMessage', { platform: platform.name })
-      return
-    }
-
-    const messageIds: string[] = []
-    
-    // 收集所有消息ID（think + tool）
-    for (const record of this.thinkingRecords) {
-      if (record.messageId) messageIds.push(record.messageId)
-    }
-    for (const record of this.toolRecords) {
-      if (record.messageId) messageIds.push(record.messageId)
-    }
-
-    if (messageIds.length === 0) {
-      return
-    }
-
-    logger.debug('Deleting all aux messages', { count: messageIds.length, platform: platform.name })
-    
-    // 批量删除消息
-    for (const messageId of messageIds) {
-      try {
-        await platform.deleteMessage(chatId, messageId)
-      } catch (error) {
-        logger.error('Failed to delete message', { messageId, error: String(error) })
-      }
-    }
-  }
-
-  /** 发送汇总消息（thinking 和 tools 分开） */
-  private async sendSummaryMessages(platform: Platform, chatId: string, event: AgentEvent): Promise<void> {
-    const hasThinking = this.thinkingRecords.length > 0
-    const hasTools = this.toolRecords.length > 0
-
-    // 1. 先发送思考过程汇总（独立消息）
-    if (hasThinking) {
-      const thinkingContent = this.buildThinkingSummaryContent(platform.name)
-      if (thinkingContent) {
-        const title = '思考过程'
-        if (platform.sendCollapsible) {
-          await platform.sendCollapsible(chatId, title, thinkingContent, { parseMode: 'text' })
-        } else {
-          await platform.send(chatId, `**${title}**\n\n${thinkingContent}`, { parseMode: 'Markdown' })
-        }
-      }
-    }
-
-    // 2. 再发送工具使用汇总（独立消息，可能分段）
-    if (hasTools) {
-      const toolParts = this.buildToolSummaryParts(platform.name)
-      for (let i = 0; i < toolParts.length; i++) {
-        const part = toolParts[i]
-        const title = toolParts.length > 1 
-          ? `使用工具 (${i + 1}/${toolParts.length})`
-          : `使用工具 (${this.toolRecords.length}个)`
-        
-        if (platform.sendCollapsible) {
-          await platform.sendCollapsible(chatId, title, part, { parseMode: 'text' })
-        } else {
-          await platform.send(chatId, `**${title}**\n\n${part}`, { parseMode: 'Markdown' })
-        }
-      }
-    }
-  }
-
-  /** 构建思考过程汇总内容 */
-  private buildThinkingSummaryContent(platform: string): string {
-    // Telegram 可折叠消息建议最大长度
-    const MAX_LENGTH = platform === 'telegram' ? 3000 : 3500
-
-    let content = ''
-    for (const record of this.thinkingRecords) {
-      content += `${record.content}\n\n`
-    }
-    
-    // 如果思考过程太长，截断
-    if (content.length > MAX_LENGTH) {
-      content = content.slice(0, MAX_LENGTH - 100) + '\n... (内容已截断)'
-    }
-    
-    return content.trim()
-  }
-
-  /** 构建工具使用汇总分段 */
-  private buildToolSummaryParts(platform: string): string[] {
-    const parts: string[] = []
-    const totalTools = this.toolRecords.length
-    
-    // Telegram 可折叠消息建议最大长度
-    const MAX_LENGTH = platform === 'telegram' ? 3000 : 3500
-    
-    // 每个消息最多 5 个工具
-    const toolsPerPart = 5
-    
-    for (let i = 0; i < totalTools; i += toolsPerPart) {
-      const toolBatch = this.toolRecords.slice(i, i + toolsPerPart)
-      let toolContent = ''
-      
-      for (const tool of toolBatch) {
-        // 提取 description
-        let description = ''
-        if (tool.toolInput && typeof tool.toolInput === 'object') {
-          const input = tool.toolInput as Record<string, unknown>
-          if (input.description && typeof input.description === 'string') {
-            description = input.description
-          }
-        }
-
-        // 工具标题
-        toolContent += `${tool.toolName}`
-        if (description) {
-          toolContent += ` - ${description}`
-        }
-        toolContent += '\n'
-
-        // 输入（简短显示）
-        if (tool.toolInput) {
-          let inputStr = ''
-          if (typeof tool.toolInput === 'string') {
-            inputStr = tool.toolInput
-          } else {
-            inputStr = JSON.stringify(tool.toolInput, null, 2)
-          }
-          // 限制输入长度
-          if (inputStr.length > 300) {
-            inputStr = inputStr.slice(0, 300) + '\n...'
-          }
-          toolContent += `${inputStr}\n`
-        }
-
-        // 结果
-        if (tool.toolResult) {
-          let resultStr = tool.toolResult
-          if (resultStr.length > 200) {
-            resultStr = resultStr.slice(0, 200) + '\n...'
-          }
-          toolContent += `结果: ${resultStr}\n`
-        }
-        toolContent += '\n'
-      }
-
-      parts.push(toolContent.trim())
-    }
-
-    return parts
-  }
-
-  /** 格式化单条工具消息（tool_use + tool_result） */
-  private formatSingleToolMessage(
-    tool: {
-      toolName: string
-      toolInput: unknown
-      toolResult?: string
-      useTime: Date
-    },
-    platform: string
-  ): { title: string; content: string } {
-    // 提取 description
-    let description = ''
-    if (tool.toolInput && typeof tool.toolInput === 'object') {
-      const input = tool.toolInput as Record<string, unknown>
-      if (input.description && typeof input.description === 'string') {
-        description = input.description
-      }
-    }
-
-    // 构建标题
-    const title = description
-      ? `🔧 ${tool.toolName} - ${description}`
-      : `🔧 ${tool.toolName}`
-
-    // 格式化输入
-    let inputStr = ''
-    if (tool.toolInput) {
-      if (typeof tool.toolInput === 'string') {
-        inputStr = tool.toolInput
-      } else {
-        inputStr = JSON.stringify(tool.toolInput, null, 2)
-      }
-    }
-    if (inputStr.length > 400) {
-      inputStr = inputStr.slice(0, 400) + '\n...'
-    }
-
-    // 格式化结果
-    let resultStr = tool.toolResult || ''
-    if (resultStr.length > 300) {
-      resultStr = resultStr.slice(0, 300) + '\n...'
-    }
-
-    if (platform === 'telegram') {
-      let content = `${tool.toolName}`
-      if (inputStr) {
-        content += `\n${inputStr}`
-      }
-      if (resultStr) {
-        content += `\n\n📤 ${resultStr}`
-      }
-      return { title, content }
-    }
-
-    // 其他平台使用 Markdown
-    let content = `**${tool.toolName}**`
-    if (inputStr) {
-      content += `\n\n\`\`\`\n${inputStr}\n\`\`\``
-    }
-    if (resultStr) {
-      content += `\n\n📤 \`\`\`\n${resultStr}\n\`\`\``
-    }
-    return { title, content }
   }
 
   /** 格式化成本信息（无 emoji） */
@@ -884,87 +1025,6 @@ export class Engine {
     }
     return parts.join(' · ')
   }
-
-  /** 格式化思考消息 */
-  private formatThinkingMessage(content: string, platform: string): { title: string; content: string } {
-    const title = '💭 思考过程'
-    if (platform === 'telegram') {
-      // Telegram: 返回纯文本内容（不含 HTML 标签），由 sendCollapsible 包装
-      return { title, content }
-    }
-    // 其他平台使用 Markdown
-    return {
-      title,
-      content: `**${title}**\n\n${content}`
-    }
-  }
-
-  /** 格式化工具使用消息 */
-  private formatToolUseMessage(toolName: string, toolInput: unknown, platform: string): { title: string; content: string } {
-    // 提取 description（如果有）用于显示在标题中
-    let description = ''
-    if (toolInput && typeof toolInput === 'object') {
-      const input = toolInput as Record<string, unknown>
-      if (input.description && typeof input.description === 'string') {
-        description = input.description
-      }
-    }
-
-    // 构建标题：包含工具名和 description（如果有）
-    const title = description
-      ? `🔧 使用工具: ${toolName} - ${description}`
-      : `🔧 使用工具: ${toolName}`
-
-    let inputStr = ''
-    if (toolInput) {
-      if (typeof toolInput === 'string') {
-        inputStr = toolInput
-      } else {
-        inputStr = JSON.stringify(toolInput, null, 2)
-      }
-    }
-
-    // 限制内容长度（即时消息最多 800 字符）
-    const MAX_INPUT = 800
-    if (inputStr.length > MAX_INPUT) {
-      inputStr = inputStr.slice(0, MAX_INPUT) + '\n... (已截断)'
-    }
-
-    if (platform === 'telegram') {
-      // Telegram: 返回纯文本内容（不含 HTML 标签），由 sendCollapsible 包装
-      // 内容中不再重复显示 description（已在标题中）
-      const content = inputStr
-        ? `${toolName}\n${inputStr}`
-        : toolName
-      return { title, content }
-    }
-
-    // 其他平台使用 Markdown
-    const content = inputStr
-      ? `**${toolName}**\n\n\`\`\`\n${inputStr}\n\`\`\``
-      : `**${toolName}**`
-    return { title, content }
-  }
-
-  /** 格式化工具结果消息 */
-  private formatToolResultMessage(toolName: string, result: string, platform: string): { title: string; content: string } {
-    const title = `📤 ${toolName} 结果`
-    const truncated = result.length > 500 ? result.slice(0, 500) + '\n... (已截断)' : result
-
-    if (platform === 'telegram') {
-      // Telegram: 返回纯文本内容（不含 HTML 标签），由 sendCollapsible 包装
-      return { title, content: truncated }
-    }
-
-    // 其他平台使用 Markdown
-    return {
-      title,
-      content: `**${title}**\n\n\`\`\`\n${truncated}\n\`\`\``
-    }
-  }
-
-  /** Telegram 消息最大长度（预留安全边距） */
-  private readonly TELEGRAM_MAX_LENGTH = 3800
 
   /** 格式化时间戳为可读格式 */
   private formatTime(time: Date): string {

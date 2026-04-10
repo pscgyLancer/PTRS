@@ -1631,6 +1631,26 @@ export class FeishuPlatform implements Platform {
     }
   }
 
+  /** 编辑已有消息（更新卡片内容） */
+  async editMessage(_chatId: string, messageId: string, text: string, _options?: SendOptions): Promise<void> {
+    try {
+      // text 参数已经是卡片 JSON 字符串（由 buildUnifiedCard 生成）
+      // 飞书需要使用 patch 更新卡片内容
+      await this.client.im.message.patch({
+        path: { message_id: messageId },
+        data: { content: text },
+      })
+      logger.debug('Feishu message edited', { messageId })
+    } catch (error) {
+      const errStr = String(error)
+      // 忽略 "not modified" 错误
+      if (!errStr.includes('not modified')) {
+        logger.error('Error editing Feishu message', { messageId, error: errStr })
+        throw error
+      }
+    }
+  }
+
   /** 开始流式发送消息 */
   async sendStreaming(chatId: string, _options?: SendOptions): Promise<StreamingController> {
     const controller = new FeishuStreamingController(this.client, chatId)
