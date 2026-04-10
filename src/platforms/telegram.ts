@@ -132,6 +132,13 @@ async function withRetry<T>(
       return await fn()
     } catch (error) {
       lastError = error instanceof Error ? error : new Error(String(error))
+      const errStr = lastError.message
+      
+      // "not modified" 是正常情况（内容未变化），静默返回
+      if (errStr.includes('not modified') || errStr.includes('Bad Request: message is not modified')) {
+        return undefined as T
+      }
+      
       const isLastAttempt = attempt === maxRetries
 
       if (isLastAttempt) {
@@ -781,7 +788,7 @@ export class TelegramPlatform implements Platform {
   async sendCollapsible(chatId: string, title: string, content: string, options?: SendOptions): Promise<string> {
     const { chatId: realChatId, threadId } = this.parseChatId(chatId)
 
-    // 预先转义 title 和 content
+    // 预先转义 title 和 content（纯文本格式，确保折叠功能正常）
     const escapedTitle = this.escapeHtml(title)
     let escapedContent = this.escapeHtml(content)
 
@@ -944,18 +951,47 @@ export class TelegramPlatform implements Platform {
         reply_markup: keyboard,
       })
     } catch (error) {
-      logger.error('Error editing Telegram message', { chatId: realChatId, messageId, error: String(error) })
-      // Markdown 解析失败时尝试纯文本
-      if (options?.parseMode === 'Markdown') {
+      const errStr = String(error)
+      // "not modified" 是正常情况（内容未变化），静默忽略
+      if (errStr.includes('not modified') || errStr.includes('Bad Request: message is not modified')) {
+        return
+      }
+      // HTML/Markdown 解析失败时，降级为纯文本重试一次
+      if ((options?.parseMode === 'HTML' || options?.parseMode === 'Markdown') && errStr.includes("can't parse entities")) {
         try {
-          const keyboard = this.buildInlineKeyboard(options?.inlineKeyboard)
           await this.bot.api.editMessageText(realChatId, Number(messageId), text, {
             parse_mode: undefined,
-            reply_markup: keyboard,
           })
-        } catch {
-          // 忽略
+        } catch (fallbackError) {
+          const fallbackErrStr = String(fallbackError)
+          // 降级后仍可能是 "not modified"，同样忽略
+          if (fallbackErrStr.includes('not modified') || fallbackErrStr.includes('Bad Request: message is not modified')) {
+            return
+          }
+          logger.error('Error editing Telegram message (fallback)', { chatId: realChatId, messageId, error: fallbackErrStr })
         }
+        return
+      }
+      // 其他错误（网络问题等），使用 withRetry 重试
+      try {
+        await withRetry(
+          async () => {
+            const keyboard = this.buildInlineKeyboard(options?.inlineKeyboard)
+            await this.bot.api.editMessageText(realChatId, Number(messageId), text, {
+              parse_mode: options?.parseMode === 'text' ? undefined : options?.parseMode,
+              reply_markup: keyboard,
+            })
+          },
+          RETRY_CONFIG.MAX_RETRIES,
+          'editMessageText'
+        )
+      } catch (retryError) {
+        const retryErrStr = String(retryError)
+        // 重试后仍可能是 "not modified"，忽略
+        if (retryErrStr.includes('not modified') || retryErrStr.includes('Bad Request: message is not modified')) {
+          return
+        }
+        logger.error('Error editing Telegram message after retries', { chatId: realChatId, messageId, error: retryErrStr })
       }
     }
   }

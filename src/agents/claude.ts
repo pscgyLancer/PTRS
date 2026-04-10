@@ -45,8 +45,7 @@ export class ClaudeAgent implements Agent {
   ): Promise<{ sessionId: string; result: string }> {
     let result = ''
     let newSessionId = ''
-    let accumulatedThinking = '' // 累积思考内容
-    let hasSentThinking = false // 是否已发送过 thinking 事件
+    let accumulatedThinking = '' // 累积思考内容（用于内部记录）
 
     try {
       const isBypass = this.config.permissions?.defaultMode === 'bypassPermissions'
@@ -146,9 +145,11 @@ export class ClaudeAgent implements Agent {
             if (msg.message?.content) {
               const content = msg.message.content
 
-              // 提取 thinking 内容并累积
+              // 提取 thinking 内容并立即发送
               const thinkingText = this.extractThinking(content)
               if (thinkingText) {
+                // 立即发送 thinking 事件（每次只发送新增部分，engine.ts 会追加）
+                onEvent({ type: 'thinking', content: thinkingText })
                 accumulatedThinking += (accumulatedThinking ? '\n\n' : '') + thinkingText
               }
 
@@ -175,11 +176,6 @@ export class ClaudeAgent implements Agent {
               // 提取 text 内容
               const text = this.extractText(content)
               if (text) {
-                // 在有 text 内容且累积了 thinking 且未发送过时才发送 thinking
-                if (accumulatedThinking && !hasSentThinking) {
-                  onEvent({ type: 'thinking', content: accumulatedThinking })
-                  hasSentThinking = true
-                }
                 result += text
                 onEvent({ type: 'text', content: text })
               }
