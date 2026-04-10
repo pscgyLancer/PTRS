@@ -1032,8 +1032,19 @@ export class Engine {
 
     // 发送"正在输入"提示
     let reactionId: string | undefined
+    let typingInterval: NodeJS.Timeout | null = null
     if (platform.indicateTyping) {
       await platform.indicateTyping(msg.chatId)
+      // 每5秒持续发送typing状态，直到对话结束
+      typingInterval = setInterval(async () => {
+        if (this.activeChats.has(chatKey)) {
+          try {
+            await platform.indicateTyping!(msg.chatId)
+          } catch (error) {
+            // 忽略typing发送失败
+          }
+        }
+      }, 5000)
     }
     // 同时添加表情反应（如果支持）
     if (platform.react && msg.messageId) {
@@ -1127,6 +1138,10 @@ export class Engine {
         await platform.unreact(msg.chatId, msg.messageId, reactionId)
       }
     } finally {
+      // 清除typing定时器
+      if (typingInterval) {
+        clearInterval(typingInterval)
+      }
       // 标记对话结束
       this.activeChats.delete(chatKey)
     }
