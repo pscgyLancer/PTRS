@@ -758,7 +758,7 @@ export class Engine {
     if (hasText) {
       // 如果有工具区域，在工具后添加分割线
       if (hasTools) {
-        parts.push(`\n\n${'—'.repeat(20)}\n\n` + this.markdownToHtml(this.unifiedState.textContent))
+        parts.push(`\n\n${'—'.repeat(16)}\n\n` + this.markdownToHtml(this.unifiedState.textContent))
       } else {
         parts.push('\n\n' + this.markdownToHtml(this.unifiedState.textContent))
       }
