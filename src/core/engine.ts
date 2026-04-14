@@ -26,6 +26,24 @@ export interface SendRequest {
   targetChat?: { platform: string; chatId: string }
 }
 
+/** 每个对话独立的统一消息状态 */
+interface ChatMessageState {
+  thinkingContent: string
+  thinkingStartTime?: Date
+  startTime?: Date
+  visibleTools: Array<{ name: string; description: string; status: 'pending' | 'done'; input?: string; addedAt: number }>
+  completedTools: Array<{ name: string; description: string; input?: string; result?: string; timestamp?: Date }>
+  textContent: string
+  messageId?: string
+  lastSentContent: string
+  hasSentFinal: boolean
+  hasShownError: boolean
+  editPromiseChain: Promise<void>
+  editThrottleTimer?: ReturnType<typeof setTimeout>
+  hasPendingEdit: boolean
+  lastEditTime: number
+}
+
 /** 消息引擎 */
 export class Engine {
   private sessions: SessionManager
@@ -489,40 +507,51 @@ export class Engine {
     } catch (error) {
       logger.error('handleMessage error', { error: String(error), chatId: msg.chatId })
       const platform = this.platforms.get(msg.platform)
-      if (platform && !this.hasShownError) {
+      if (platform && !this.getChatState(msg.chatId).hasShownError) {
         await platform.send(msg.chatId, `❌ 处理消息时出错: ${error}`)
       }
     }
   }
 
-  // ============== 统一消息状态 ==============
-  /** 统一消息状态（整合 thinking/tool/text 为一条持续编辑的消息） */
-  private unifiedState = {
-    thinkingContent: '',
-    thinkingStartTime: undefined as Date | undefined,
-    startTime: undefined as Date | undefined,
-    visibleTools: [] as Array<{ name: string; description: string; status: 'pending' | 'done'; input?: string; addedAt: number }>,
-    completedTools: [] as Array<{ name: string; description: string; input?: string; result?: string; timestamp?: Date }>,
-    textContent: '',
-    messageId: undefined as string | undefined,
-    lastSentContent: '', // 上次发送的内容，用于避免重复编辑
-  }
-  /** 当前对话的chatId（用于验证消息归属） */
-  private auxMessageChatId?: string
-  /** 是否已发送过最终消息（防止重复发送） */
-  private hasSentFinal = false
-  /** 是否已显示过错误消息（防止重复发送） */
-  private hasShownError = false
-  /** 编辑操作的 Promise 链（用于串行化并发编辑） */
-  private editPromiseChain = Promise.resolve()
-  /** 节流定时器 */
-  private editThrottleTimer?: NodeJS.Timeout
-  /** 是否有待处理的编辑 */
-  private hasPendingEdit = false
-  /** 上次编辑时间（用于节流） */
-  private lastEditTime = 0
+  // ============== 每对话独立的统一消息状态 ==============
+  /** 每个 chatId 独立的消息状态（支持多 topic 并发） */
+  private chatStates = new Map<string, ChatMessageState>()
   /** 编辑节流间隔（ms） */
   private readonly EDIT_THROTTLE_INTERVAL = 150
+
+  /** 获取指定 chatId 的消息状态（不存在则创建） */
+  private getChatState(chatId: string): ChatMessageState {
+    let s = this.chatStates.get(chatId)
+    if (!s) {
+      s = {
+        thinkingContent: '',
+        thinkingStartTime: undefined,
+        startTime: undefined,
+        visibleTools: [],
+        completedTools: [],
+        textContent: '',
+        messageId: undefined,
+        lastSentContent: '',
+        hasSentFinal: false,
+        hasShownError: false,
+        editPromiseChain: Promise.resolve(),
+        editThrottleTimer: undefined,
+        hasPendingEdit: false,
+        lastEditTime: 0,
+      }
+      this.chatStates.set(chatId, s)
+    }
+    return s
+  }
+
+  /** 重置并移除指定 chatId 的消息状态 */
+  private resetChatState(chatId: string): void {
+    const s = this.chatStates.get(chatId)
+    if (s?.editThrottleTimer) {
+      clearTimeout(s.editThrottleTimer)
+    }
+    this.chatStates.delete(chatId)
+  }
 
   /** 处理 Agent 事件 */
   private async handleAgentEvent(
@@ -532,17 +561,13 @@ export class Engine {
     _streamingController: StreamingController | null,
     accumulatedText: string
   ): Promise<void> {
-    // 验证chatId是否变化（新对话开始时重置）
-    if (this.auxMessageChatId && this.auxMessageChatId !== chatId) {
-      this.resetAuxState()
-    }
-    this.auxMessageChatId = chatId
+    const state = this.getChatState(chatId)
 
     switch (event.type) {
       case 'text':
         // 文本消息 - 追加到统一状态的文本区域
         if (accumulatedText) {
-          this.unifiedState.textContent = accumulatedText
+          state.textContent = accumulatedText
           await this.editOrSend(platform, chatId)
         }
         break
@@ -551,20 +576,20 @@ export class Engine {
         // 思考过程 - 追加到统一状态的 thinking 区域
         if (event.content) {
           // 记录开始时间（首次 thinking）
-          const isFirstThinking = !this.unifiedState.thinkingStartTime
+          const isFirstThinking = !state.thinkingStartTime
           if (isFirstThinking) {
-            this.unifiedState.thinkingStartTime = new Date()
+            state.thinkingStartTime = new Date()
           }
           // 追加 thinking 内容（多段 thinking 可能分多次到达）
-          if (this.unifiedState.thinkingContent) {
-            this.unifiedState.thinkingContent += '\n\n' + event.content
+          if (state.thinkingContent) {
+            state.thinkingContent += '\n\n' + event.content
           } else {
-            this.unifiedState.thinkingContent = event.content
+            state.thinkingContent = event.content
           }
           logger.debug('Thinking event', { 
             isFirstThinking, 
-            hasMessageId: !!this.unifiedState.messageId,
-            thinkingLen: this.unifiedState.thinkingContent.length 
+            hasMessageId: !!state.messageId,
+            thinkingLen: state.thinkingContent.length 
           })
           // 首次 thinking 强制立即发送，确保在 tool_use 之前显示
           await this.editOrSend(platform, chatId, isFirstThinking)
@@ -575,8 +600,8 @@ export class Engine {
         // 工具调用 - 添加到可见工具列表
         logger.debug('Tool use event', { 
           tool: event.toolName, 
-          hasMessageId: !!this.unifiedState.messageId,
-          visibleToolsCount: this.unifiedState.visibleTools.length 
+          hasMessageId: !!state.messageId,
+          visibleToolsCount: state.visibleTools.length 
         })
         if (event.toolName) {
           // 提取 description（如果有）
@@ -592,7 +617,7 @@ export class Engine {
           const inputStr = event.toolInput ? JSON.stringify(event.toolInput) : undefined
 
           // 添加到可见工具列表（记录添加时间）
-          this.unifiedState.visibleTools.push({
+          state.visibleTools.push({
             name: event.toolName,
             description,
             status: 'pending',
@@ -602,11 +627,11 @@ export class Engine {
           // 智能移除：超过 3 个时，只移除已完成且显示超过 1 秒的工具
           const MIN_DISPLAY_TIME = 1000 // 最少显示 1 秒
           const now = Date.now()
-          while (this.unifiedState.visibleTools.length > 3) {
-            const oldest = this.unifiedState.visibleTools[0]
+          while (state.visibleTools.length > 3) {
+            const oldest = state.visibleTools[0]
             // 如果最早的工具已完成且显示超过 1 秒，则移除
             if (oldest.status === 'done' && (now - oldest.addedAt) >= MIN_DISPLAY_TIME) {
-              this.unifiedState.visibleTools.shift()
+              state.visibleTools.shift()
             } else {
               // 否则暂时允许超过 3 个，保留正在进行的或未显示够时间的工具
               break
@@ -623,12 +648,12 @@ export class Engine {
           const result = String(event.toolResult || event.content || '').trim()
                 
           // 找到最近一个 pending 状态的工具
-          const pendingTool = this.unifiedState.visibleTools.find(t => t.status === 'pending')
+          const pendingTool = state.visibleTools.find(t => t.status === 'pending')
           if (pendingTool) {
             pendingTool.status = 'done'
                   
             // 记录到 completedTools（用于 done 时汇总）
-            this.unifiedState.completedTools.push({
+            state.completedTools.push({
               name: pendingTool.name,
               description: pendingTool.description,
               input: pendingTool.input,
@@ -652,66 +677,42 @@ export class Engine {
         // 错误信息 - 直接展示
         const errorMsg = event.error || event.content || 'unknown'
         logger.error('Agent event error', { error: errorMsg })
-        this.hasShownError = true
+        state.hasShownError = true
         await platform.send(chatId, `❌ 错误: ${errorMsg}`)
         break
 
       case 'done':
         // 最终消息：编辑统一消息为最终版本，发送工具汇总
-        if (!this.hasSentFinal) {
-          this.hasSentFinal = true
+        if (!state.hasSentFinal) {
+          state.hasSentFinal = true
           // 清除待处理的节流定时器
-          if (this.editThrottleTimer) {
-            clearTimeout(this.editThrottleTimer)
-            this.editThrottleTimer = undefined
+          if (state.editThrottleTimer) {
+            clearTimeout(state.editThrottleTimer)
+            state.editThrottleTimer = undefined
           }
           // 等待所有排队中的编辑完成
-          await this.editPromiseChain
+          await state.editPromiseChain
           await this.sendFinalSummaryMessage(platform, chatId, event)
         }
         break
     }
   }
 
-  /** 重置统一消息状态 */
-  private resetAuxState(): void {
-    this.unifiedState = {
-      thinkingContent: '',
-      thinkingStartTime: undefined,
-      startTime: undefined,
-      visibleTools: [],
-      completedTools: [],
-      textContent: '',
-      messageId: undefined,
-      lastSentContent: '',
-    }
-    this.auxMessageChatId = undefined
-    this.hasSentFinal = false
-    // 清理节流定时器
-    if (this.editThrottleTimer) {
-      clearTimeout(this.editThrottleTimer)
-      this.editThrottleTimer = undefined
-    }
-    this.hasPendingEdit = false
-    this.lastEditTime = 0
-    this.hasShownError = false
-    // 注意：不要重置 editPromiseChain，让旧链自然结束
-    // 由于 hasSentFinal 保护，链上的旧任务即使执行也会立即 return
-  }
+
 
   /** 构建统一消息的 HTML 内容（Telegram） */
-  private buildUnifiedHtml(): string {
+  private buildUnifiedHtml(state: ChatMessageState): string {
     const parts: string[] = []
       
     // 计算时间
-    const elapsed = this.unifiedState.startTime
-      ? Math.round((Date.now() - this.unifiedState.startTime.getTime()) / 1000)
+    const elapsed = state.startTime
+      ? Math.round((Date.now() - state.startTime.getTime()) / 1000)
       : 0
       
     // 检查是否有实质内容
-    const hasContent = this.unifiedState.thinkingContent ||
-                       this.unifiedState.textContent ||
-                       this.unifiedState.visibleTools.length > 0
+    const hasContent = state.thinkingContent ||
+                       state.textContent ||
+                       state.visibleTools.length > 0
           
     // 如果没有实质内容，显示占位消息（纯文本）
     if (!hasContent) {
@@ -719,11 +720,11 @@ export class Engine {
     }
       
     // 区域1: thinking（流式阶段用普通 blockquote，确保编辑时内容实时更新）
-    if (this.unifiedState.thinkingContent) {
-      const elapsedSec = this.unifiedState.thinkingStartTime
-        ? Math.floor((Date.now() - this.unifiedState.thinkingStartTime.getTime()) / 1000)
+    if (state.thinkingContent) {
+      const elapsedSec = state.thinkingStartTime
+        ? Math.floor((Date.now() - state.thinkingStartTime.getTime()) / 1000)
         : 0
-      const escapedThinking = this.escapeHtml(this.unifiedState.thinkingContent)
+      const escapedThinking = this.escapeHtml(state.thinkingContent)
       // 限制 thinking 长度，为其他区域预留空间
       const maxThinkingLen = 1500
       const truncatedThinking = escapedThinking.length > maxThinkingLen
@@ -734,11 +735,11 @@ export class Engine {
     }
       
     // 区域2: 工具调用列表（最多3条，普通文本显示）
-    const hasTools = this.unifiedState.visibleTools.length > 0
-    const hasText = this.unifiedState.textContent
+    const hasTools = state.visibleTools.length > 0
+    const hasText = state.textContent
     
     if (hasTools) {
-      const toolLines = this.unifiedState.visibleTools.map(tool => {
+      const toolLines = state.visibleTools.map(tool => {
         const emoji = tool.status === 'pending' ? '🔵' : '🟢'
         // 优先显示 description，如果没有则显示截断的 input
         let displayText = ''
@@ -758,9 +759,9 @@ export class Engine {
     if (hasText) {
       // 如果有工具区域，在工具后添加分割线
       if (hasTools) {
-        parts.push(`\n\n${'—'.repeat(16)}\n\n` + this.markdownToHtml(this.unifiedState.textContent))
+        parts.push(`\n\n${'—'.repeat(16)}\n\n` + this.markdownToHtml(state.textContent))
       } else {
-        parts.push('\n\n' + this.markdownToHtml(this.unifiedState.textContent))
+        parts.push('\n\n' + this.markdownToHtml(state.textContent))
       }
     }
   
@@ -776,18 +777,18 @@ export class Engine {
   }
 
   /** 构建统一消息的飞书卡片 JSON */
-  private buildUnifiedCard(): string {
+  private buildUnifiedCard(state: ChatMessageState): string {
     const elements: Record<string, unknown>[] = []
       
     // 计算时间
-    const elapsed = this.unifiedState.startTime
-      ? Math.round((Date.now() - this.unifiedState.startTime.getTime()) / 1000)
+    const elapsed = state.startTime
+      ? Math.round((Date.now() - state.startTime.getTime()) / 1000)
       : 0
           
     // 检查是否有实质内容
-    const hasContent = this.unifiedState.thinkingContent ||
-                       this.unifiedState.textContent ||
-                       this.unifiedState.visibleTools.length > 0
+    const hasContent = state.thinkingContent ||
+                       state.textContent ||
+                       state.visibleTools.length > 0
           
     // 如果没有实质内容，显示占位消息（纯文本）
     if (!hasContent) {
@@ -800,15 +801,15 @@ export class Engine {
     }
       
     // 区域1: thinking（可折叠面板）
-    if (this.unifiedState.thinkingContent) {
-      const elapsedSec = this.unifiedState.thinkingStartTime
-        ? Math.floor((Date.now() - this.unifiedState.thinkingStartTime.getTime()) / 1000)
+    if (state.thinkingContent) {
+      const elapsedSec = state.thinkingStartTime
+        ? Math.floor((Date.now() - state.thinkingStartTime.getTime()) / 1000)
         : 0
       // 限制 thinking 长度
       const maxThinkingLen = 1500
-      const truncatedThinking = this.unifiedState.thinkingContent.length > maxThinkingLen
-        ? this.unifiedState.thinkingContent.slice(0, maxThinkingLen) + '...'
-        : this.unifiedState.thinkingContent
+      const truncatedThinking = state.thinkingContent.length > maxThinkingLen
+        ? state.thinkingContent.slice(0, maxThinkingLen) + '...'
+        : state.thinkingContent
       
       elements.push({
         tag: 'collapsible_panel',
@@ -825,11 +826,11 @@ export class Engine {
     }
         
     // 区域2: 工具调用列表（最多3条）
-    const hasTools = this.unifiedState.visibleTools.length > 0
-    const hasText = this.unifiedState.textContent
+    const hasTools = state.visibleTools.length > 0
+    const hasText = state.textContent
     
     if (hasTools) {
-      const toolLines = this.unifiedState.visibleTools.map(tool => {
+      const toolLines = state.visibleTools.map(tool => {
         const emoji = tool.status === 'pending' ? '🔵' : '🟢'
         // 优先显示 description，如果没有则显示截断的 input
         let displayText = ''
@@ -848,9 +849,9 @@ export class Engine {
     if (hasText) {
       // 如果有工具区域，在工具后添加分割线
       if (hasTools) {
-        elements.push({ tag: 'markdown', content: `${'—'.repeat(20)}\n\n${this.unifiedState.textContent}` })
+        elements.push({ tag: 'markdown', content: `${'—'.repeat(20)}\n\n${state.textContent}` })
       } else {
-        elements.push({ tag: 'markdown', content: this.unifiedState.textContent })
+        elements.push({ tag: 'markdown', content: state.textContent })
       }
     }
     
@@ -867,29 +868,30 @@ export class Engine {
     chatId: string,
     forceSend: boolean = false
   ): Promise<void> {
+    const state = this.getChatState(chatId)
     // 如果平台不支持 editMessage，使用旧的分散发送模式
-    if (!platform.editMessage && !this.unifiedState.messageId) {
+    if (!platform.editMessage && !state.messageId) {
       // 不支持 editMessage 且还没有消息ID，走旧的分散发送逻辑
       return this.fallbackSend(platform, chatId)
     }
 
     // 使用 Promise 链串行化编辑操作
-    this.editPromiseChain = this.editPromiseChain.then(async () => {
+    state.editPromiseChain = state.editPromiseChain.then(async () => {
       // 在链内部开头增加保护：done 后不再编辑
-      if (this.hasSentFinal) return
+      if (state.hasSentFinal) return
       try {
         // 节流逻辑（forceSend 为 true 时跳过）
         const now = Date.now()
-        const timeSinceLastEdit = now - this.lastEditTime
-        
+        const timeSinceLastEdit = now - state.lastEditTime
+
         if (!forceSend && timeSinceLastEdit < this.EDIT_THROTTLE_INTERVAL) {
           // 设置节流定时器
-          if (!this.editThrottleTimer) {
-            this.hasPendingEdit = true
-            this.editThrottleTimer = setTimeout(() => {
-              this.editThrottleTimer = undefined
-              if (this.hasPendingEdit) {
-                this.hasPendingEdit = false
+          if (!state.editThrottleTimer) {
+            state.hasPendingEdit = true
+            state.editThrottleTimer = setTimeout(() => {
+              state.editThrottleTimer = undefined
+              if (state.hasPendingEdit) {
+                state.hasPendingEdit = false
                 this.editOrSend(platform, chatId).catch(err => {
                   logger.debug('Throttled edit failed', { error: String(err) })
                 })
@@ -898,30 +900,30 @@ export class Engine {
           }
           return
         }
-        
-        this.lastEditTime = Date.now()
-        this.hasPendingEdit = false
-        
+
+        state.lastEditTime = Date.now()
+        state.hasPendingEdit = false
+
         // 构建消息内容
-        const content = platform.name === 'telegram' 
-          ? this.buildUnifiedHtml() 
-          : this.buildUnifiedCard()
-        
+        const content = platform.name === 'telegram'
+          ? this.buildUnifiedHtml(state)
+          : this.buildUnifiedCard(state)
+
         // 检查内容是否与上次发送的相同，避免不必要的编辑
-        if (content === this.unifiedState.lastSentContent) {
+        if (content === state.lastSentContent) {
           logger.debug('Content unchanged, skipping edit')
           return
         }
-        
-        if (!this.unifiedState.messageId) {
+
+        if (!state.messageId) {
           // 首次发送
           const options = platform.name === 'telegram'
             ? { parseMode: 'HTML' as const }
             : undefined
           logger.debug('Sending first unified message', { forceSend, contentLen: content.length })
           const messageId = await platform.send(chatId, content, options)
-          this.unifiedState.messageId = messageId
-          this.unifiedState.lastSentContent = content
+          state.messageId = messageId
+          state.lastSentContent = content
           logger.debug('Unified message sent', { messageId })
         } else {
           // 编辑现有消息
@@ -929,10 +931,10 @@ export class Engine {
             const options = platform.name === 'telegram'
               ? { parseMode: 'HTML' as const }
               : undefined
-            logger.debug('Editing unified message', { messageId: this.unifiedState.messageId, forceSend })
-            await platform.editMessage(chatId, this.unifiedState.messageId, content, options)
-            this.unifiedState.lastSentContent = content
-            logger.debug('Unified message edited', { messageId: this.unifiedState.messageId })
+            logger.debug('Editing unified message', { messageId: state.messageId, forceSend })
+            await platform.editMessage(chatId, state.messageId, content, options)
+            state.lastSentContent = content
+            logger.debug('Unified message edited', { messageId: state.messageId })
           }
         }
       } catch (error) {
@@ -943,7 +945,7 @@ export class Engine {
         }
       }
     })
-    return this.editPromiseChain
+    return state.editPromiseChain
   }
 
   /** 降级发送方法（不支持 editMessage 的平台） */
@@ -956,18 +958,19 @@ export class Engine {
     }
     
     // 其他平台：发送普通文本
-    if (this.unifiedState.textContent) {
-      await platform.send(chatId, this.unifiedState.textContent, { parseMode: 'Markdown' })
+    const fbState = this.chatStates.get(chatId)
+    if (fbState?.textContent) {
+      await platform.send(chatId, fbState.textContent, { parseMode: 'Markdown' })
     }
   }
 
   /** 构建最终消息的 HTML 内容（done 时使用，不含工具行） */
-  private buildFinalHtml(costInfo?: string): string {
+  private buildFinalHtml(state: ChatMessageState, costInfo?: string): string {
     const parts: string[] = []
       
     // 计算时间
-    const elapsed = this.unifiedState.startTime
-      ? Math.round((Date.now() - this.unifiedState.startTime.getTime()) / 1000)
+    const elapsed = state.startTime
+      ? Math.round((Date.now() - state.startTime.getTime()) / 1000)
       : 0
       
     // 构建底部成本信息（只显示 cost，没有时间）
@@ -978,11 +981,11 @@ export class Engine {
     }
       
     // 区域1: thinking 区域
-    if (this.unifiedState.thinkingContent) {
-      const elapsedSec = this.unifiedState.thinkingStartTime
-        ? Math.floor((Date.now() - this.unifiedState.thinkingStartTime.getTime()) / 1000)
+    if (state.thinkingContent) {
+      const elapsedSec = state.thinkingStartTime
+        ? Math.floor((Date.now() - state.thinkingStartTime.getTime()) / 1000)
         : 0
-      const escapedThinking = this.escapeHtml(this.unifiedState.thinkingContent)
+      const escapedThinking = this.escapeHtml(state.thinkingContent)
       const maxThinkingLen = 1500
       const truncatedThinking = escapedThinking.length > maxThinkingLen
         ? escapedThinking.slice(0, maxThinkingLen) + '...'
@@ -991,8 +994,8 @@ export class Engine {
     }
       
     // 区域2: 文本内容
-    if (this.unifiedState.textContent) {
-      parts.push('\n\n' + this.markdownToHtml(this.unifiedState.textContent))
+    if (state.textContent) {
+      parts.push('\n\n' + this.markdownToHtml(state.textContent))
     }
   
     // 区域3: 成本信息（最底部，普通文本）- 只在有 costInfo 时显示
@@ -1011,12 +1014,12 @@ export class Engine {
   }
 
   /** 构建最终消息的飞书卡片 JSON */
-  private buildFinalCard(costInfo?: string): string {
+  private buildFinalCard(state: ChatMessageState, costInfo?: string): string {
     const elements: Record<string, unknown>[] = []
       
     // 计算时间
-    const elapsed = this.unifiedState.startTime
-      ? Math.round((Date.now() - this.unifiedState.startTime.getTime()) / 1000)
+    const elapsed = state.startTime
+      ? Math.round((Date.now() - state.startTime.getTime()) / 1000)
       : 0
       
     // 构建底部成本信息（只显示 cost，没有时间）
@@ -1027,14 +1030,14 @@ export class Engine {
     }
       
     // 区域1: thinking 区域
-    if (this.unifiedState.thinkingContent) {
-      const elapsedSec = this.unifiedState.thinkingStartTime
-        ? Math.floor((Date.now() - this.unifiedState.thinkingStartTime.getTime()) / 1000)
+    if (state.thinkingContent) {
+      const elapsedSec = state.thinkingStartTime
+        ? Math.floor((Date.now() - state.thinkingStartTime.getTime()) / 1000)
         : 0
       const maxThinkingLen = 1500
-      const truncatedThinking = this.unifiedState.thinkingContent.length > maxThinkingLen
-        ? this.unifiedState.thinkingContent.slice(0, maxThinkingLen) + '...'
-        : this.unifiedState.thinkingContent
+      const truncatedThinking = state.thinkingContent.length > maxThinkingLen
+        ? state.thinkingContent.slice(0, maxThinkingLen) + '...'
+        : state.thinkingContent
       
       elements.push({
         tag: 'collapsible_panel',
@@ -1051,8 +1054,8 @@ export class Engine {
     }
   
     // 区域2: 文本内容
-    if (this.unifiedState.textContent) {
-      elements.push({ tag: 'markdown', content: this.unifiedState.textContent })
+    if (state.textContent) {
+      elements.push({ tag: 'markdown', content: state.textContent })
     }
   
     // 区域3: 成本信息（最底部，灰色小字）- 只在有 costInfo 时显示
@@ -1072,8 +1075,8 @@ export class Engine {
   }
 
   /** 构建工具汇总消息（纯文本格式，用于不支持 HTML 的平台） */
-  private buildToolSummaryContent(): string {
-    const tools = this.unifiedState.completedTools
+  private buildToolSummaryContent(state: ChatMessageState): string {
+    const tools = state.completedTools
     if (tools.length === 0) return ''
 
     const sections: string[] = []
@@ -1115,45 +1118,46 @@ export class Engine {
 
   /** 发送最终汇总消息（编辑统一消息为最终版本，发送工具汇总） */
   private async sendFinalSummaryMessage(platform: Platform, chatId: string, event: AgentEvent): Promise<void> {
+    const state = this.getChatState(chatId)
     // 构建成本信息
     const costInfo = this.formatCostInfo(event.costUSD, event.inputTokens, event.outputTokens)
-    
+
     // 1. 编辑统一消息为最终版本（去掉工具行）
-    if (this.unifiedState.messageId && platform.editMessage) {
+    if (state.messageId && platform.editMessage) {
       const finalContent = platform.name === 'telegram'
-        ? this.buildFinalHtml(costInfo)
-        : this.buildFinalCard(costInfo)
-      
+        ? this.buildFinalHtml(state, costInfo)
+        : this.buildFinalCard(state, costInfo)
+
       const options = platform.name === 'telegram'
         ? { parseMode: 'HTML' as const }
         : undefined
-      
+
       try {
-        await platform.editMessage(chatId, this.unifiedState.messageId, finalContent, options)
-        logger.debug('Unified message finalized', { messageId: this.unifiedState.messageId })
+        await platform.editMessage(chatId, state.messageId, finalContent, options)
+        logger.debug('Unified message finalized', { messageId: state.messageId })
       } catch (error) {
         const errStr = String(error)
         if (!errStr.includes('not modified')) {
           logger.error('Failed to finalize unified message', { error: errStr })
         }
       }
-    } else if (!this.unifiedState.messageId) {
+    } else if (!state.messageId) {
       // 如果统一消息还没发送（例如只有 text），发送最终消息
       const finalContent = platform.name === 'telegram'
-        ? this.buildFinalHtml(costInfo)
-        : this.buildFinalCard(costInfo)
-      
+        ? this.buildFinalHtml(state, costInfo)
+        : this.buildFinalCard(state, costInfo)
+
       const options = platform.name === 'telegram'
         ? { parseMode: 'HTML' as const }
         : undefined
-      
+
       await platform.send(chatId, finalContent, options)
     }
-    
+
     // 2. 如果有已完成的工具，发送工具汇总消息（纯文本格式，确保折叠功能正常）
-    if (this.unifiedState.completedTools.length > 0) {
-      const title = `使用工具汇总 (${this.unifiedState.completedTools.length}个)`
-      const toolSummary = this.buildToolSummaryContent()
+    if (state.completedTools.length > 0) {
+      const title = `使用工具汇总 (${state.completedTools.length}个)`
+      const toolSummary = this.buildToolSummaryContent(state)
       if (platform.sendCollapsible) {
         // 使用纯文本格式，sendCollapsible 会自动 escapeHtml
         await platform.sendCollapsible(chatId, title, toolSummary, { parseMode: 'text' })
@@ -1161,9 +1165,9 @@ export class Engine {
         await platform.send(chatId, `**${title}**\n\n${toolSummary}`, { parseMode: 'Markdown' })
       }
     }
-    
+
     // 3. 清空记录
-    this.resetAuxState()
+    this.resetChatState(chatId)
   }
 
   /** 格式化成本信息（无 emoji） */
@@ -1307,8 +1311,9 @@ export class Engine {
 
     try {
       // 立即发送"思考中"占位消息
-      this.unifiedState.startTime = new Date()
-      this.unifiedState.thinkingStartTime = new Date()
+      const chatState = this.getChatState(msg.chatId)
+      chatState.startTime = new Date()
+      chatState.thinkingStartTime = new Date()
       await this.editOrSend(platform, msg.chatId, true) // forceSend=true 跳过节流
           
       // 调用 Agent（传递附件）
@@ -1369,7 +1374,7 @@ export class Engine {
       logger.error('Agent error', { chatId: msg.chatId, error: errMsg })
       // 如果错误已通过 error 事件发送过，就不再重复发送
       try {
-        if (!this.hasShownError) {
+        if (!this.getChatState(msg.chatId).hasShownError) {
           await platform.send(msg.chatId, `❌ 错误: ${errMsg}`)
         }
       } catch (sendErr) {
