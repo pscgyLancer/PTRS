@@ -82,6 +82,7 @@ export default async function main() {
         getStatusCardData: (chatId) => engine.getStatusCardData(chatId),
         getSessionListCardData: (chatId, page) => engine.getSessionListCardData(chatId, page),
         getSkillsCardData: (chatId) => engine.getSkillsCardData(chatId),
+        getMcpCardData: (chatId) => engine.getMcpCardData(chatId),
       })
     }
   }

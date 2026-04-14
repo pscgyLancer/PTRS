@@ -278,12 +278,24 @@ export interface SkillsCardData {
   globalDir: string
 }
 
+/** MCP 卡片数据 */
+export interface McpCardData {
+  enabled: boolean
+  servers: Array<{
+    name: string
+    type: string   // stdio | sse | http
+    detail: string // command 或 url
+    isEnabled: boolean
+  }>
+}
+
 /** 卡片数据提供者（由 Engine 实现，Platform 调用） */
 export interface CardDataProvider {
   getDirCardData(chatId: string): DirCardData
   getStatusCardData(chatId: string): StatusCardData
   getSessionListCardData(chatId: string, page?: number): Promise<SessionListCardData>
   getSkillsCardData(chatId: string): Promise<SkillsCardData>
+  getMcpCardData(chatId: string): McpCardData
 }
 
 /** 命令类型 */

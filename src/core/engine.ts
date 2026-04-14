@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, unlink
 import { isAbsolute, resolve, join } from 'path'
 import { homedir } from 'os'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'http'
-import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, PermissionResult, StreamingController, DirCardData, StatusCardData, SessionListCardData, SkillsCardData, AgentEvent, McpServerConfig } from './types.js'
+import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, PermissionResult, StreamingController, DirCardData, StatusCardData, SessionListCardData, SkillsCardData, McpCardData, AgentEvent, McpServerConfig } from './types.js'
 import { SessionManager } from './session.js'
 import { parseCommand, getHelpText } from './command.js'
 import { logger } from '../utils/logger.js'
@@ -307,6 +307,32 @@ export class Engine {
       .map(s => ({ name: s.name, description: s.description }))
 
     return { builtinTools: [], projectSkills, globalSkills, projectDir, globalDir }
+  }
+
+  /** 获取 MCP 卡片数据 */
+  getMcpCardData(_chatId: string): McpCardData {
+    const allServers = this.loadMcpServersFromSettings()
+    const servers = Object.entries(allServers).map(([name, config]) => {
+      let type = 'stdio'
+      let detail = ''
+      if ('command' in config) {
+        type = 'stdio'
+        detail = config.command + (config.args?.length ? ' ' + config.args.join(' ') : '')
+      } else if ('url' in config) {
+        type = config.type || 'sse'
+        detail = config.url
+      }
+      return {
+        name,
+        type,
+        detail,
+        isEnabled: name in this.mcpServers,
+      }
+    })
+    return {
+      enabled: this.mcpEnabled,
+      servers,
+    }
   }
 
   /** 创建权限处理回调（注入到 Agent） */

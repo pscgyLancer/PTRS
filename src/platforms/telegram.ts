@@ -46,6 +46,7 @@ const helpMenuGroups: HelpMenuGroup[] = [
     title: '🛠️ 工具',
     items: [
       { command: '/skills', desc: '列出可用技能', action: 'act:/skills' },
+      { command: '/mcp', desc: '管理 MCP 服务器', action: 'act:/mcp' },
     ],
   },
   {
@@ -1041,7 +1042,7 @@ export class TelegramPlatform implements Platform {
         message_thread_id: threadId,
       })
     } catch (error) {
-      logger.error('Error sending typing indicator', { chatId: realChatId, error: String(error) })
+      logger.debug('Typing indicator failed', { chatId: realChatId, error: String(error) })
     }
   }
 
