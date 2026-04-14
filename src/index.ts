@@ -101,6 +101,9 @@ export default async function main() {
   await Promise.all(startPromises)
   logger.info('All platforms started', { count: platforms.size })
 
+  // 注册动态命令（skills + MCP）到平台菜单
+  await engine.registerPlatformCommands()
+
   // 优雅关闭
   const shutdown = async () => {
     logger.info('Shutting down...')

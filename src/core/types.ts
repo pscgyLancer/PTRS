@@ -161,6 +161,8 @@ export interface Platform {
   stop?(): Promise<void>
   /** 设置卡片数据提供者（由 Engine 调用） */
   setCardDataProvider?(provider: CardDataProvider): void
+  /** 注册动态命令到平台命令菜单（skills、MCP 等） */
+  registerDynamicCommands?(commands: Array<{ command: string; description: string }>): Promise<void>
 }
 
 /** 消息处理器 */

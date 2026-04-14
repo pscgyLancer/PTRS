@@ -1046,6 +1046,33 @@ export class TelegramPlatform implements Platform {
     }
   }
 
+  /** 注册动态命令到 Telegram / 菜单（内置命令 + skills + MCP） */
+  async registerDynamicCommands(extra: Array<{ command: string; description: string }>): Promise<void> {
+    try {
+      // 内置命令优先
+      const builtinCmds = menuCommands.flat().map(c => ({ command: c.command, description: c.desc }))
+      const builtinSet = new Set(builtinCmds.map(c => c.command))
+      // 追加动态命令（去重、Telegram 命令名只允许小写字母数字和下划线，最长 32 字符）
+      const dynamicCmds = extra
+        .filter(c => !builtinSet.has(c.command))
+        .map(c => ({
+          command: c.command.toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, 32),
+          description: c.description.slice(0, 256),
+        }))
+        .filter(c => c.command && !builtinSet.has(c.command))
+      const allCmds = [...builtinCmds, ...dynamicCmds]
+      // Telegram 限制最多 100 个命令
+      const cmds = allCmds.slice(0, 100)
+      await Promise.all([
+        this.bot.api.setMyCommands(cmds),
+        this.bot.api.setMyCommands(cmds, { scope: { type: 'all_group_chats' } }),
+      ])
+      logger.info('Telegram bot commands updated', { builtin: builtinCmds.length, dynamic: dynamicCmds.length })
+    } catch (error) {
+      logger.warn('Failed to update bot commands', { error: String(error) })
+    }
+  }
+
   /** 下载 Telegram 文件并转为 Attachment */
   private async downloadFile(fileId: string, fileName: string, mimeType: string): Promise<Attachment | null> {
     try {

@@ -85,10 +85,10 @@ export class Engine {
   private chatWorkDirs = new Map<string, string>()
   /** 用户添加的自定义模型列表（持久化到 .ptrs/models.json） */
   private savedModels: string[] = []
-  /** MCP 服务器是否已启用 */
-  private mcpEnabled = false
-  /** 已加载的 MCP 服务器配置 */
-  private mcpServers: Record<string, McpServerConfig> = {}
+  /** 所有已发现的 MCP 服务器配置（从 settings 加载） */
+  private allMcpServers: Record<string, McpServerConfig> = {}
+  /** 被禁用的 MCP 服务器名称（持久化） */
+  private disabledMcpServers = new Set<string>()
   /** 内置模型列表 */
   private static readonly BUILTIN_MODELS = [
     { key: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
@@ -140,6 +140,9 @@ export class Engine {
     }
     this.restoreLastChatContext()
     this.loadPerChatSettings()
+
+    // 默认加载并启用所有 MCP 服务器
+    this.initMcpServers()
 
     // 启动内嵌 API Server
     this.startApiServer()
@@ -311,8 +314,7 @@ export class Engine {
 
   /** 获取 MCP 卡片数据 */
   getMcpCardData(_chatId: string): McpCardData {
-    const allServers = this.loadMcpServersFromSettings()
-    const servers = Object.entries(allServers).map(([name, config]) => {
+    const servers = Object.entries(this.allMcpServers).map(([name, config]) => {
       let type = 'stdio'
       let detail = ''
       if ('command' in config) {
@@ -326,11 +328,12 @@ export class Engine {
         name,
         type,
         detail,
-        isEnabled: name in this.mcpServers,
+        isEnabled: !this.disabledMcpServers.has(name),
       }
     })
+    const activeCount = servers.filter(s => s.isEnabled).length
     return {
-      enabled: this.mcpEnabled,
+      enabled: activeCount > 0,
       servers,
     }
   }
@@ -1920,51 +1923,77 @@ export class Engine {
 
   /** 处理 /mcp 命令 */
   private async handleMcpCommand(platform: Platform, chatId: string, args?: string): Promise<void> {
-    const arg = args?.trim().toLowerCase()
+    const parts = args?.trim().split(/\s+/) || []
+    const action = parts[0]?.toLowerCase()
+    const serverName = parts.slice(1).join(' ')
 
-    if (arg === 'on') {
-      // 加载并启用 MCP 服务器
-      this.mcpServers = this.loadMcpServersFromSettings()
-      const count = Object.keys(this.mcpServers).length
-      if (count === 0) {
-        await platform.send(chatId, '⚠️ 未找到任何 MCP 服务器配置\n\n💡 请在以下位置配置 mcpServers:\n• `~/.claude/settings.json`\n• `~/.claude/settings.local.json`\n• `.claude/settings.json`\n• `.claude/settings.local.json`', { parseMode: 'Markdown' })
-        return
+    if (action === 'on') {
+      if (serverName) {
+        // 启用单个: /mcp on <name>
+        if (!(serverName in this.allMcpServers)) {
+          await platform.send(chatId, `❌ 未找到 MCP 服务器: \`${serverName}\``, { parseMode: 'Markdown' })
+          return
+        }
+        this.disabledMcpServers.delete(serverName)
+        this.persistDisabledMcpServers()
+        this.syncMcpToAgents()
+        await platform.send(chatId, `✅ 已启用 MCP 服务器: \`${serverName}\``, { parseMode: 'Markdown' })
+      } else {
+        // 启用所有: /mcp on
+        this.disabledMcpServers.clear()
+        this.persistDisabledMcpServers()
+        this.syncMcpToAgents()
+        const count = Object.keys(this.allMcpServers).length
+        await platform.send(chatId, `✅ 已启用全部 ${count} 个 MCP 服务器`)
       }
-      this.mcpEnabled = true
-      // 同步到所有 Agent
-      for (const [, agent] of this.agents) {
-        if (agent.setMcpServers) agent.setMcpServers(this.mcpServers)
+      this.registerPlatformCommands().catch(() => {})
+    } else if (action === 'off') {
+      if (serverName) {
+        // 禁用单个: /mcp off <name>
+        if (!(serverName in this.allMcpServers)) {
+          await platform.send(chatId, `❌ 未找到 MCP 服务器: \`${serverName}\``, { parseMode: 'Markdown' })
+          return
+        }
+        this.disabledMcpServers.add(serverName)
+        this.persistDisabledMcpServers()
+        this.syncMcpToAgents()
+        await platform.send(chatId, `✅ 已禁用 MCP 服务器: \`${serverName}\``, { parseMode: 'Markdown' })
+      } else {
+        // 禁用所有: /mcp off
+        for (const name of Object.keys(this.allMcpServers)) {
+          this.disabledMcpServers.add(name)
+        }
+        this.persistDisabledMcpServers()
+        this.syncMcpToAgents()
+        await platform.send(chatId, '✅ 已禁用所有 MCP 服务器')
       }
-      const names = Object.keys(this.mcpServers).map(n => `  • \`${n}\``).join('\n')
-      await platform.send(chatId, `✅ 已启用 ${count} 个 MCP 服务器:\n${names}`, { parseMode: 'Markdown' })
-    } else if (arg === 'off') {
-      // 禁用 MCP 服务器
-      this.mcpEnabled = false
-      this.mcpServers = {}
-      for (const [, agent] of this.agents) {
-        if (agent.setMcpServers) agent.setMcpServers({})
+      this.registerPlatformCommands().catch(() => {})
+    } else if (action === 'reload') {
+      // 重新加载配置: /mcp reload
+      this.allMcpServers = this.loadMcpServersFromSettings()
+      // 清理已不存在的 disabled 条目
+      for (const name of [...this.disabledMcpServers]) {
+        if (!(name in this.allMcpServers)) this.disabledMcpServers.delete(name)
       }
-      await platform.send(chatId, '✅ 已禁用所有 MCP 服务器')
+      this.persistDisabledMcpServers()
+      this.syncMcpToAgents()
+      const total = Object.keys(this.allMcpServers).length
+      await platform.send(chatId, `✅ 已重新加载，共 ${total} 个 MCP 服务器`)
+      this.registerPlatformCommands().catch(() => {})
     } else {
       // 列出 MCP 服务器
-      const allServers = this.loadMcpServersFromSettings()
-      const count = Object.keys(allServers).length
-      const enabledCount = Object.keys(this.mcpServers).length
+      const total = Object.keys(this.allMcpServers).length
+      const activeCount = total - this.disabledMcpServers.size
 
-      let text = `🔌 *MCP 服务器*\n\n`
-      text += `状态: ${this.mcpEnabled ? '✅ 已启用' : '❌ 未启用'}`
-      if (this.mcpEnabled) {
-        text += ` (${enabledCount} 个)`
-      }
-      text += `\n`
+      let text = `🔌 *MCP 服务器* (${activeCount}/${total})\n`
 
-      if (count === 0) {
+      if (total === 0) {
         text += `\n未找到任何 MCP 服务器配置`
         text += `\n\n💡 请在 Claude Code 设置文件中配置 \`mcpServers\``
       } else {
-        text += `\n*已配置的服务器 (${count}):*\n`
-        for (const [name, config] of Object.entries(allServers)) {
-          const isEnabled = name in this.mcpServers
+        text += `\n`
+        for (const [name, config] of Object.entries(this.allMcpServers)) {
+          const isEnabled = !this.disabledMcpServers.has(name)
           const status = isEnabled ? '🟢' : '⚪'
           let detail = ''
           if ('command' in config) {
@@ -1976,20 +2005,91 @@ export class Engine {
         }
       }
 
-      // InlineKeyboard 按钮
+      // InlineKeyboard: 每个服务器一行切换按钮 + 底部全局操作
       const keyboard: { text: string; callbackData: string }[][] = []
-      if (count > 0) {
-        if (this.mcpEnabled) {
-          keyboard.push([{ text: '🔴 禁用所有', callbackData: '/mcp off' }])
-        } else {
-          keyboard.push([{ text: '🟢 启用所有', callbackData: '/mcp on' }])
-        }
+      for (const name of Object.keys(this.allMcpServers)) {
+        const isEnabled = !this.disabledMcpServers.has(name)
+        keyboard.push([{
+          text: isEnabled ? `🔴 禁用 ${name}` : `🟢 启用 ${name}`,
+          callbackData: isEnabled ? `/mcp off ${name}` : `/mcp on ${name}`,
+        }])
+      }
+      if (total > 1) {
+        keyboard.push([
+          { text: '🟢 启用所有', callbackData: '/mcp on' },
+          { text: '🔴 禁用所有', callbackData: '/mcp off' },
+        ])
+      }
+      if (total > 0) {
+        keyboard.push([{ text: '🔄 重新加载', callbackData: '/mcp reload' }])
       }
 
       await platform.send(chatId, text, {
         parseMode: 'Markdown',
         inlineKeyboard: keyboard.length > 0 ? keyboard : undefined,
       })
+    }
+  }
+
+  /** 初始化 MCP 服务器（默认全部启用） */
+  private initMcpServers(): void {
+    this.allMcpServers = this.loadMcpServersFromSettings()
+    // 从持久化恢复 disabled 列表
+    this.loadDisabledMcpServers()
+    // 同步到 agent
+    this.syncMcpToAgents()
+    const total = Object.keys(this.allMcpServers).length
+    const active = total - this.disabledMcpServers.size
+    if (total > 0) {
+      logger.info('MCP servers initialized', { total, active, disabled: [...this.disabledMcpServers] })
+    }
+  }
+
+  /** 获取当前启用的 MCP 服务器 */
+  private getActiveMcpServers(): Record<string, McpServerConfig> {
+    const active: Record<string, McpServerConfig> = {}
+    for (const [name, config] of Object.entries(this.allMcpServers)) {
+      if (!this.disabledMcpServers.has(name)) {
+        active[name] = config
+      }
+    }
+    return active
+  }
+
+  /** 同步当前启用的 MCP 服务器到所有 Agent */
+  private syncMcpToAgents(): void {
+    const active = this.getActiveMcpServers()
+    for (const [, agent] of this.agents) {
+      if (agent.setMcpServers) agent.setMcpServers(active)
+    }
+  }
+
+  /** 加载持久化的 disabled MCP 列表 */
+  private loadDisabledMcpServers(): void {
+    const file = join(this.ptrsDir, 'mcp-disabled.json')
+    if (!existsSync(file)) return
+    try {
+      const data = JSON.parse(readFileSync(file, 'utf-8'))
+      if (Array.isArray(data)) {
+        // 只保留仍然存在的服务器名
+        for (const name of data) {
+          if (typeof name === 'string' && name in this.allMcpServers) {
+            this.disabledMcpServers.add(name)
+          }
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
+  /** 持久化 disabled MCP 列表 */
+  private persistDisabledMcpServers(): void {
+    try {
+      writeFileSync(
+        join(this.ptrsDir, 'mcp-disabled.json'),
+        JSON.stringify([...this.disabledMcpServers]),
+      )
+    } catch (e) {
+      logger.error('Failed to persist disabled MCP list', { error: String(e) })
     }
   }
 
@@ -2109,6 +2209,33 @@ export class Engine {
       model: this.currentModel,
       mode: this.currentMode,
       workDir: this.currentWorkDir,
+    }
+  }
+
+  /** 将 skills 和 MCP 工具注册到各平台的命令菜单 */
+  async registerPlatformCommands(): Promise<void> {
+    const cmds: Array<{ command: string; description: string }> = []
+
+    // 收集 skills
+    const skills = await this.skills.listAll()
+    for (const s of skills) {
+      cmds.push({ command: s.name, description: s.description })
+    }
+
+    // 收集 MCP 服务器（每个 MCP 作为 mcp_<name> 命令展示在列表中，但不可直接调用）
+    for (const [name] of Object.entries(this.allMcpServers)) {
+      const enabled = !this.disabledMcpServers.has(name)
+      cmds.push({
+        command: `mcp_${name}`,
+        description: `[MCP${enabled ? '' : ' OFF'}] ${name}`,
+      })
+    }
+
+    // 注册到所有支持的平台
+    for (const [, platform] of this.platforms) {
+      if (platform.registerDynamicCommands) {
+        await platform.registerDynamicCommands(cmds)
+      }
     }
   }
 

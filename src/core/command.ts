@@ -65,10 +65,13 @@ export function getHelpText(): string {
                        /dir        - 显示历史记录
                        /dir <n>    - 切换到历史记录第n个
                        /dir <path> - 切换到指定路径
-  /mcp [on|off]      - 管理 MCP 服务器
-                       /mcp        - 列出已配置的 MCP 服务器
-                       /mcp on     - 启用所有 MCP 服务器
-                       /mcp off    - 禁用所有 MCP 服务器
+  /mcp [on|off] [name] - 管理 MCP 服务器
+                       /mcp            - 列出 MCP 服务器状态
+                       /mcp on         - 启用所有 MCP 服务器
+                       /mcp off        - 禁用所有 MCP 服务器
+                       /mcp on <name>  - 启用指定 MCP 服务器
+                       /mcp off <name> - 禁用指定 MCP 服务器
+                       /mcp reload     - 重新加载配置
 
 信息查看:
   /status            - 查看当前会话状态
