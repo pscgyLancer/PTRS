@@ -80,10 +80,11 @@ const menuCommands: { command: string; label: string; desc: string }[][] = [
   ],
   [
     { command: 'skills', label: '技能列表', desc: '技能列表' },
-    { command: 'clear', label: '清除会话', desc: '清除会话' },
+    { command: 'mcp', label: 'MCP', desc: '管理 MCP 服务器' },
     { command: 'status', label: '当前状态', desc: '当前状态' },
   ],
   [
+    { command: 'clear', label: '清除会话', desc: '清除会话' },
     { command: 'help', label: '帮助', desc: '帮助中心' },
   ],
 ]

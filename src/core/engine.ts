@@ -1,6 +1,7 @@
 // 消息处理引擎
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, unlinkSync, watch, type FSWatcher } from 'fs'
+import { execSync } from 'child_process'
 import { isAbsolute, resolve, join } from 'path'
 import { homedir } from 'os'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'http'
@@ -10,6 +11,25 @@ import { parseCommand, getHelpText } from './command.js'
 import { logger } from '../utils/logger.js'
 import { DirHistory } from './dir-history.js'
 import { SkillRegistry, buildSkillInvocationPrompt, type Skill } from './skill.js'
+
+/**
+ * AI 回复消息底部的快捷操作按钮（Telegram InlineKeyboard）
+ * 二维数组：每个子数组是一行按钮
+ * - label: 按钮显示文本
+ * - data:  点击后发送的命令（/command 格式，支持内置命令和 skill）
+ */
+const REPLY_QUICK_ACTIONS = [
+  [
+    { label: '🔍 Codex审查', data: '/codex 审查这一次修改' },
+    { label: '🧠 反思进化', data: '/learn' },
+    { label: '📦 提交推送', data: '/git-push' },
+  ],
+  [
+    { label: '💾 保存记忆', data: '/remember' },
+    { label: '📊 当前状态', data: '/status' },
+    { label: '🆕 新建会话', data: '/new' },
+  ],
+]
 
 /** 引擎配置 */
 export interface EngineConfig {
@@ -34,6 +54,8 @@ interface ChatMessageState {
   visibleTools: Array<{ name: string; description: string; status: 'pending' | 'done'; input?: string; addedAt: number }>
   completedTools: Array<{ name: string; description: string; input?: string; result?: string; timestamp?: Date }>
   textContent: string
+  model?: string
+  workDir?: string
   messageId?: string
   lastSentContent: string
   hasSentFinal: boolean
@@ -83,6 +105,8 @@ export class Engine {
   private chatModels = new Map<string, string>()
   /** per-chat 工作目录设置（chatKey → workDir） */
   private chatWorkDirs = new Map<string, string>()
+  /** per-chat 累计 token 使用量（chatKey → { inputTokens, outputTokens }） */
+  private chatTokenUsage = new Map<string, { inputTokens: number; outputTokens: number; lastInputTokens: number }>()
   /** 用户添加的自定义模型列表（持久化到 .ptrs/models.json） */
   private savedModels: string[] = []
   /** 所有已发现的 MCP 服务器配置（从 settings 加载） */
@@ -554,12 +578,24 @@ export class Engine {
       return
     }
 
-    // 检查是否是 skill 调用（以 / 开头但不是内置命令）
+    // 检查是否是 skill 或 MCP 快捷调用（以 / 开头但不是内置命令）
     if (msg.content.startsWith('/')) {
-      const skillName = msg.content.slice(1).split(' ')[0]
-      const skill = await this.skills.resolve(skillName)
+      const slashCmd = msg.content.slice(1).split(/\s+/)[0]?.replace(/@.*$/, '')
+
+      // MCP 快捷命令: /mcp_<name> → 切换该 MCP 服务器状态
+      if (slashCmd?.startsWith('mcp_')) {
+        const serverName = slashCmd.slice(4)
+        if (serverName in this.allMcpServers) {
+          const action = this.disabledMcpServers.has(serverName) ? 'on' : 'off'
+          await this.handleCommand(msg, 'mcp', `${action} ${serverName}`)
+          return
+        }
+      }
+
+      // Skill 调用
+      const skill = await this.skills.resolve(slashCmd)
       if (skill) {
-        await this.handleSkill(msg, skill, msg.content.slice(skillName.length + 1).trim())
+        await this.handleSkill(msg, skill, msg.content.slice(slashCmd.length + 1).trim())
         return
       }
     }
@@ -779,8 +815,11 @@ export class Engine {
                        state.textContent ||
                        state.visibleTools.length > 0
 
+    const dirName = state.workDir?.replace(/\\/g, '/').split('/').filter(Boolean).pop() || ''
+    const statusInfo = `🤖 ${this.escapeHtml(state.model || '')}${dirName ? ` ｜ 📚 ${this.escapeHtml(dirName)}` : ''}`
+
     if (!hasContent) {
-      return '🤔 思考中...'
+      return `🤔  思考中...\n${statusInfo}`
     }
 
     // 先构建工具区域和文本区域（这些是固定优先级较高的内容）
@@ -811,6 +850,9 @@ export class Engine {
       } else {
         textBlock = '\n\n' + converted
       }
+    } else {
+      // text 未出现，显示占位
+      textBlock = '\n\n⏳ 处理中...'
     }
 
     // 计算 thinking 区域可用空间
@@ -821,30 +863,33 @@ export class Engine {
 
     let thinkingBlock = ''
     if (state.thinkingContent && thinkingBudget > 100) {
-      const elapsedSec = state.thinkingStartTime
-        ? Math.floor((Date.now() - state.thinkingStartTime.getTime()) / 1000)
-        : 0
       const escapedThinking = this.escapeHtml(state.thinkingContent)
       const maxLen = Math.min(Math.max(thinkingBudget, 200), 1500)
       const truncated = escapedThinking.length > maxLen
         ? escapedThinking.slice(0, maxLen) + '...'
         : escapedThinking
-      thinkingBlock = `<blockquote>💭 思考过程 (${elapsedSec}s)\n${truncated}</blockquote>`
+      thinkingBlock = `<blockquote>💭 思考过程\n${truncated}</blockquote>`
     }
 
-    let result = (thinkingBlock + toolBlock + textBlock).trim()
+    // 底部状态栏（模型 + 项目 + 运行时间）
+    const elapsedTotal = state.startTime
+      ? Math.floor((Date.now() - state.startTime.getTime()) / 1000)
+      : 0
+    const timePart = elapsedTotal > 0 ? ` · ${elapsedTotal}s` : ''
+    const footerBlock = `\n\n<i>${statusInfo}${timePart}</i>`
+
+    let result = (thinkingBlock + toolBlock + textBlock + footerBlock).trim()
 
     // 如果仍然超长（文本区域本身就很长），从文本区域末尾截断
     if (result.length > TG_LIMIT) {
-      // 保留 thinking + tool 不变，只截断文本区域
-      const available = TG_LIMIT - thinkingBlock.length - toolBlock.length - 20
+      const available = TG_LIMIT - thinkingBlock.length - toolBlock.length - footerBlock.length - 20
       if (available > 100 && hasText) {
         const converted = this.markdownToHtml(state.textContent)
         const truncatedText = this.truncateHtml(converted, available)
         textBlock = hasTools
           ? `\n\n${'—'.repeat(16)}\n\n` + truncatedText
           : '\n\n' + truncatedText
-        result = (thinkingBlock + toolBlock + textBlock).trim()
+        result = (thinkingBlock + toolBlock + textBlock + footerBlock).trim()
       }
     }
 
@@ -865,9 +910,12 @@ export class Engine {
                        state.textContent ||
                        state.visibleTools.length > 0
           
+    const dirName = state.workDir?.replace(/\\/g, '/').split('/').filter(Boolean).pop() || ''
+    const statusInfo = `🤖 ${state.model || ''}${dirName ? ` ｜ 📚 ${dirName}` : ''}`
+
     // 如果没有实质内容，显示占位消息（纯文本）
     if (!hasContent) {
-      elements.push({ tag: 'markdown', content: '🤔 思考中...' })
+      elements.push({ tag: 'markdown', content: `🤔  思考中...\n${statusInfo}` })
       return JSON.stringify({
         schema: '2.0',
         config: { wide_screen_mode: true },
@@ -877,19 +925,16 @@ export class Engine {
       
     // 区域1: thinking（可折叠面板）
     if (state.thinkingContent) {
-      const elapsedSec = state.thinkingStartTime
-        ? Math.floor((Date.now() - state.thinkingStartTime.getTime()) / 1000)
-        : 0
       // 限制 thinking 长度
       const maxThinkingLen = 1500
       const truncatedThinking = state.thinkingContent.length > maxThinkingLen
         ? state.thinkingContent.slice(0, maxThinkingLen) + '...'
         : state.thinkingContent
-      
+
       elements.push({
         tag: 'collapsible_panel',
         header: {
-          title: { tag: 'plain_text', content: `💭 思考过程 (${elapsedSec}s)` },
+          title: { tag: 'plain_text', content: '💭 思考过程' },
           icon: { tag: 'standard_icon', token: 'down-outlined' },
           icon_position: 'right',
         },
@@ -928,8 +973,15 @@ export class Engine {
       } else {
         elements.push({ tag: 'markdown', content: state.textContent })
       }
+    } else {
+      // text 未出现，显示占位
+      elements.push({ tag: 'markdown', content: '⏳ 处理中...' })
     }
-    
+
+    // 底部状态栏（模型 + 项目 + 运行时间）
+    const timePart = elapsed > 0 ? ` · ${elapsed}s` : ''
+    elements.push({ tag: 'markdown', content: `<font color='grey'>${statusInfo}${timePart}</font>` })
+
     return JSON.stringify({
       schema: '2.0',
       config: { wide_screen_mode: true },
@@ -1063,16 +1115,13 @@ export class Engine {
 
     let thinkingBlock = ''
     if (state.thinkingContent) {
-      const elapsedSec = state.thinkingStartTime
-        ? Math.floor((Date.now() - state.thinkingStartTime.getTime()) / 1000)
-        : 0
       const escapedThinking = this.escapeHtml(state.thinkingContent)
       // thinking 至少给 200 字符，最多 1500
       const maxLen = Math.min(Math.max(thinkingBudget, 200), 1500)
       const truncated = escapedThinking.length > maxLen
         ? escapedThinking.slice(0, maxLen) + '...'
         : escapedThinking
-      thinkingBlock = `<blockquote expandable>💭 思考过程 (${elapsedSec}s)\n${truncated}</blockquote>`
+      thinkingBlock = `<blockquote expandable>💭 思考过程\n${truncated}</blockquote>`
     }
 
     let result = (thinkingBlock + textBlock + costBlock).trim()
@@ -1094,32 +1143,23 @@ export class Engine {
   private buildFinalCard(state: ChatMessageState, costInfo?: string): string {
     const elements: Record<string, unknown>[] = []
       
-    // 计算时间
-    const elapsed = state.startTime
-      ? Math.round((Date.now() - state.startTime.getTime()) / 1000)
-      : 0
-      
-    // 构建底部成本信息（只显示 cost，没有时间）
+    // 构建底部成本信息
     let costLine = ''
     if (costInfo) {
-      // costInfo 格式为 "$0.0514 · 497 tokens"，去掉💰图标
       costLine = costInfo
     }
-      
+
     // 区域1: thinking 区域
     if (state.thinkingContent) {
-      const elapsedSec = state.thinkingStartTime
-        ? Math.floor((Date.now() - state.thinkingStartTime.getTime()) / 1000)
-        : 0
       const maxThinkingLen = 1500
       const truncatedThinking = state.thinkingContent.length > maxThinkingLen
         ? state.thinkingContent.slice(0, maxThinkingLen) + '...'
         : state.thinkingContent
-      
+
       elements.push({
         tag: 'collapsible_panel',
         header: {
-          title: { tag: 'plain_text', content: `💭 思考过程 (${elapsedSec}s)` },
+          title: { tag: 'plain_text', content: '💭 思考过程' },
           icon: { tag: 'standard_icon', token: 'down-outlined' },
           icon_position: 'right',
         },
@@ -1196,8 +1236,20 @@ export class Engine {
   /** 发送最终汇总消息（编辑统一消息为最终版本，发送工具汇总） */
   private async sendFinalSummaryMessage(platform: Platform, chatId: string, event: AgentEvent): Promise<void> {
     const state = this.getChatState(chatId)
-    // 构建成本信息
-    const costInfo = this.formatCostInfo(event.costUSD, event.inputTokens, event.outputTokens)
+    // 构建成本+时间信息
+    const elapsed = state.startTime
+      ? Math.round((Date.now() - state.startTime.getTime()) / 1000)
+      : 0
+    const rawCostInfo = this.formatCostInfo(event.costUSD, event.inputTokens, event.outputTokens)
+    const costParts: string[] = []
+    if (elapsed > 0) costParts.push(`${elapsed}s`)
+    if (rawCostInfo) costParts.push(rawCostInfo)
+    const costInfo = costParts.join(' · ')
+
+    // 快捷操作按钮（仅 Telegram）
+    const replyKeyboard = platform.name === 'telegram'
+      ? REPLY_QUICK_ACTIONS.map(row => row.map(btn => ({ text: btn.label, callbackData: btn.data })))
+      : undefined
 
     // 1. 编辑统一消息为最终版本（去掉工具行）
     if (state.messageId && platform.editMessage) {
@@ -1206,7 +1258,7 @@ export class Engine {
         : this.buildFinalCard(state, costInfo)
 
       const options = platform.name === 'telegram'
-        ? { parseMode: 'HTML' as const }
+        ? { parseMode: 'HTML' as const, inlineKeyboard: replyKeyboard }
         : undefined
 
       try {
@@ -1225,7 +1277,7 @@ export class Engine {
         : this.buildFinalCard(state, costInfo)
 
       const options = platform.name === 'telegram'
-        ? { parseMode: 'HTML' as const }
+        ? { parseMode: 'HTML' as const, inlineKeyboard: replyKeyboard }
         : undefined
 
       await platform.send(chatId, finalContent, options)
@@ -1243,8 +1295,8 @@ export class Engine {
       }
     }
 
-    // 3. 清空记录
-    this.resetChatState(chatId)
+    // 3. 不在此处 resetChatState，保留 hasSentFinal=true 防止延迟事件触发重复发送
+    // 状态会在下次 processChat 开始时重置
   }
 
   /** 格式化成本信息（无 emoji） */
@@ -1276,22 +1328,37 @@ export class Engine {
       .replace(/"/g, '&quot;')
   }
   
-  /** 简单的 Markdown → HTML 转换（用于 Telegram HTML 模式） */
+  /** Markdown → HTML 转换（用于 Telegram HTML 模式） */
   private markdownToHtml(text: string): string {
-    let result = this.escapeHtml(text)
-    // 代码块 (```...```) - 先处理，避免被其他规则干扰
-    result = result.replace(/```(\w*)\n?([\s\S]*?)```/g, '<pre>$2</pre>')
-    // 行内代码 (`...`) - 需要处理转义后的内容
-    result = result.replace(/`([^`]+)`/g, '<code>$1</code>')
+    // 用占位符保护代码块和行内代码，防止内容被后续规则二次处理
+    const placeholders: string[] = []
+    const ph = (html: string) => { placeholders.push(html); return `\x00${placeholders.length - 1}\x00` }
+
+    // 代码块 (```lang\n...\n```)
+    let result = text.replace(/```(\w*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+      const escaped = this.escapeHtml(code.replace(/\n$/, ''))
+      return lang
+        ? ph(`<pre><code class="language-${this.escapeHtml(lang)}">${escaped}</code></pre>`)
+        : ph(`<pre>${escaped}</pre>`)
+    })
+    // 行内代码 (`...`)
+    result = result.replace(/`([^`]+)`/g, (_, code) => ph(`<code>${this.escapeHtml(code)}</code>`))
+
+    // 转义剩余文本
+    result = this.escapeHtml(result)
+
     // 粗体 (**...** 或 __...__)
     result = result.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')
     result = result.replace(/__(.+?)__/g, '<b>$1</b>')
-    // 斜体 (*...* 或 _..._) - 注意不要匹配已处理的 **
+    // 斜体 (*...*)
     result = result.replace(/(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)/g, '<i>$1</i>')
     // 删除线 (~~...~~)
     result = result.replace(/~~(.+?)~~/g, '<s>$1</s>')
     // 链接 [text](url)
     result = result.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>')
+
+    // 恢复占位符
+    result = result.replace(/\x00(\d+)\x00/g, (_, idx) => placeholders[Number(idx)])
     return result
   }
 
@@ -1427,10 +1494,14 @@ export class Engine {
     process.env.PTRS_CHAT_KEY = chatKey
 
     try {
+      // 重置上一次对话残留的状态（防止 hasSentFinal 阻止新对话）
+      this.resetChatState(msg.chatId)
       // 立即发送"思考中"占位消息
       const chatState = this.getChatState(msg.chatId)
       chatState.startTime = new Date()
       chatState.thinkingStartTime = new Date()
+      chatState.model = this.getEffectiveModel(chatKey)
+      chatState.workDir = this.getEffectiveWorkDir(chatKey)
       await this.editOrSend(platform, msg.chatId, true) // forceSend=true 跳过节流
           
       // 调用 Agent（传递附件）
@@ -1454,6 +1525,14 @@ export class Engine {
             if (event.costUSD !== undefined) costUSD = event.costUSD
             if (event.inputTokens !== undefined) inputTokens = event.inputTokens
             if (event.outputTokens !== undefined) outputTokens = event.outputTokens
+            // 累计 token 使用量
+            if (inputTokens !== undefined || outputTokens !== undefined) {
+              const prev = this.chatTokenUsage.get(chatKey) || { inputTokens: 0, outputTokens: 0, lastInputTokens: 0 }
+              prev.inputTokens += inputTokens || 0
+              prev.outputTokens += outputTokens || 0
+              prev.lastInputTokens = inputTokens || 0
+              this.chatTokenUsage.set(chatKey, prev)
+            }
           }
           await this.handleAgentEvent(platform, msg.chatId, event, null, accumulatedText)
         },
@@ -1551,6 +1630,7 @@ export class Engine {
         // 创建新会话并可选地开始对话
         this.sessions.clear(platform.name, chatId)
         this.autoApproveChats.delete(`${platform.name}:${chatId}`)
+        this.chatTokenUsage.delete(chatKey)
         logger.info('New session created', { chatId })
 
         // 构建状态信息
@@ -1681,6 +1761,7 @@ export class Engine {
       case 'clear':
         this.sessions.clear(platform.name, chatId)
         this.autoApproveChats.delete(`${platform.name}:${chatId}`)
+        this.chatTokenUsage.delete(chatKey)
         logger.info('Session cleared', { chatId })
         await platform.send(chatId, '✅ 会话已清除')
         break
@@ -1775,25 +1856,47 @@ export class Engine {
         }
         break
 
-      case 'status':
+      case 'status': {
         const session = this.sessions.get(platform.name, chatId)
         const isActive = this.activeChats.has(chatKey)
+        const effectiveWorkDir = this.getEffectiveWorkDir(chatKey)
+        const projectName = effectiveWorkDir.replace(/\\/g, '/').split('/').filter(Boolean).pop() || effectiveWorkDir
+
         let statusText = '📊 *当前状态*\n\n'
         statusText += `🤖 模型: ${this.getEffectiveModel(chatKey)}${this.chatModels.has(chatKey) ? ' (独立)' : ' (全局)'}\n`
         statusText += `🔒 模式: ${this.currentMode}\n`
-        statusText += `📁 目录: ${this.getEffectiveWorkDir(chatKey)}${this.chatWorkDirs.has(chatKey) ? ' (独立)' : ' (全局)'}\n`
-        statusText += `💬 对话中: ${isActive ? '是' : '否'}\n\n`
+        statusText += `📁 目录: ${effectiveWorkDir}${this.chatWorkDirs.has(chatKey) ? ' (独立)' : ' (全局)'}\n`
+        statusText += `💬 对话中: ${isActive ? '是' : '否'}\n`
+
+        // 上下文使用量
+        const usage = this.chatTokenUsage.get(chatKey)
+        if (usage) {
+          const lastCtx = usage.lastInputTokens
+          const totalIn = usage.inputTokens
+          const totalOut = usage.outputTokens
+          statusText += `📏 上下文: ${this.formatTokenCount(lastCtx)} (累计 ↑${this.formatTokenCount(totalIn)} ↓${this.formatTokenCount(totalOut)})\n`
+        }
+
+        // Git 变更
+        const gitInfo = this.getGitStatus(effectiveWorkDir)
+        if (gitInfo) {
+          statusText += `\n*Git 变更* (${projectName})\n`
+          statusText += gitInfo
+        }
+
+        // 会话信息
+        statusText += `\n*会话信息*\n`
         if (session) {
-          statusText += `*会话信息*\n`
-          statusText += `ID: ${session.agentSessionId || '无'}\n`
-          statusText += `项目: ${session.projectId}\n`
+          statusText += `ID: \`${session.agentSessionId || '无'}\`\n`
+          statusText += `项目: ${projectName}\n`
           statusText += `创建: ${session.createdAt.toLocaleString()}\n`
           statusText += `更新: ${session.updatedAt.toLocaleString()}`
         } else {
-          statusText += `*会话信息*: 无活跃会话`
+          statusText += `无活跃会话`
         }
         await platform.send(chatId, statusText, { parseMode: 'Markdown' })
         break
+      }
 
       case 'help':
         // 飞书平台使用帮助卡片
@@ -2201,6 +2304,49 @@ export class Engine {
       return '...' + parts.slice(-2).join('/')
     }
     return path
+  }
+
+  /** 格式化 token 数为可读格式（如 128k, 1.2M） */
+  private formatTokenCount(tokens: number): string {
+    if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`
+    if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(0)}k`
+    return String(tokens)
+  }
+
+  /** 获取指定目录的 git 状态摘要 */
+  private getGitStatus(workDir: string): string | null {
+    try {
+      const gitStatus = execSync('git status --short', {
+        cwd: workDir,
+        encoding: 'utf-8',
+        timeout: 5000,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      }).trim()
+
+      if (!gitStatus) return '`(无变更)`\n'
+
+      const lines = gitStatus.split('\n').filter(Boolean)
+
+      // 统计
+      const modified = lines.filter(l => l.match(/^.?M/)).length
+      const added = lines.filter(l => l.startsWith('A ') || l.startsWith('??')).length
+      const deleted = lines.filter(l => l.match(/^.?D/)).length
+      const parts: string[] = []
+      if (modified > 0) parts.push(`${modified} 修改`)
+      if (added > 0) parts.push(`${added} 新增`)
+      if (deleted > 0) parts.push(`${deleted} 删除`)
+      let summary = parts.join(', ') + '\n'
+
+      // 列表显示
+      const display = lines.slice(0, 15)
+      summary += '```\n' + display.join('\n')
+      if (lines.length > 15) summary += `\n... 还有 ${lines.length - 15} 个文件`
+      summary += '\n```\n'
+
+      return summary
+    } catch {
+      return null
+    }
   }
 
   /** 获取当前配置 */
