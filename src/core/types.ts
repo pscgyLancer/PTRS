@@ -48,6 +48,12 @@ export type PermissionHandler = (
   }
 ) => Promise<PermissionResult>
 
+/** MCP 服务器配置 */
+export type McpServerConfig =
+  | { type?: 'stdio'; command: string; args?: string[]; env?: Record<string, string> }
+  | { type: 'sse'; url: string; headers?: Record<string, string> }
+  | { type: 'http'; url: string; headers?: Record<string, string> }
+
 /** Agent 配置 */
 export interface AgentConfig {
   model?: string
@@ -64,6 +70,8 @@ export interface AgentConfig {
   }
   /** 跳过危险模式权限提示 */
   skipDangerousModePermissionPrompt?: boolean
+  /** MCP 服务器配置 */
+  mcpServers?: Record<string, McpServerConfig>
 }
 
 /** Agent 接口 */
@@ -73,7 +81,8 @@ export interface Agent {
     prompt: string,
     sessionId: string | null,
     onEvent: (event: AgentEvent) => void,
-    attachments?: Attachment[]
+    attachments?: Attachment[],
+    options?: { model?: string; cwd?: string }
   ): Promise<{ sessionId: string; result: string }>
   clearSession?(sessionId: string): void
   listSessions?(ctx?: unknown): Promise<AgentSessionInfo[]>
@@ -83,6 +92,8 @@ export interface Agent {
   setModel?(model: string): void
   setPermissionMode?(mode: PermissionMode): void
   setPermissionHandler?(handler: PermissionHandler): void
+  setMcpServers?(servers: Record<string, McpServerConfig>): void
+  getMcpServers?(): Record<string, McpServerConfig> | undefined
 }
 
 /** 附件类型 */
@@ -289,6 +300,7 @@ export type CommandType =
   | 'skills'
   | 'switch'
   | 'menu'
+  | 'mcp'
 
 /** 命令解析结果 */
 export interface ParsedCommand {

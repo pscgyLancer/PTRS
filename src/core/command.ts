@@ -19,6 +19,7 @@ const COMMANDS: CommandType[] = [
   'skills',
   'switch',
   'menu',
+  'mcp',
 ]
 
 /** 解析命令 */
@@ -64,6 +65,10 @@ export function getHelpText(): string {
                        /dir        - 显示历史记录
                        /dir <n>    - 切换到历史记录第n个
                        /dir <path> - 切换到指定路径
+  /mcp [on|off]      - 管理 MCP 服务器
+                       /mcp        - 列出已配置的 MCP 服务器
+                       /mcp on     - 启用所有 MCP 服务器
+                       /mcp off    - 禁用所有 MCP 服务器
 
 信息查看:
   /status            - 查看当前会话状态

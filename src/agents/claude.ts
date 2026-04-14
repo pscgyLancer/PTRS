@@ -4,7 +4,7 @@ import { query, listSessions as sdkListSessions } from '@anthropic-ai/claude-age
 import { writeFileSync, mkdirSync, existsSync } from 'fs'
 import { join } from 'path'
 import { homedir } from 'os'
-import type { Agent, AgentEvent, AgentConfig, AgentSessionInfo, Attachment, PermissionHandler, PermissionMode } from '../core/types.js'
+import type { Agent, AgentEvent, AgentConfig, AgentSessionInfo, Attachment, PermissionHandler, PermissionMode, McpServerConfig } from '../core/types.js'
 import { logger } from '../utils/logger.js'
 
 /** Claude Agent 配置 */
@@ -19,6 +19,7 @@ export class ClaudeAgent implements Agent {
   private sessions: Map<string, string> = new Map() // agentSessionId -> sessionId
   private permissionHandler?: PermissionHandler
   private requestCounter = 0
+  private mcpServers?: Record<string, McpServerConfig>
 
   constructor(config: ClaudeAgentOptions = {}) {
     this.config = {
@@ -41,7 +42,8 @@ export class ClaudeAgent implements Agent {
     prompt: string,
     sessionId: string | null,
     onEvent: (event: AgentEvent) => void,
-    attachments?: Attachment[]
+    attachments?: Attachment[],
+    options?: { model?: string; cwd?: string }
   ): Promise<{ sessionId: string; result: string }> {
     let result = ''
     let newSessionId = ''
@@ -51,11 +53,14 @@ export class ClaudeAgent implements Agent {
       const isBypass = this.config.permissions?.defaultMode === 'bypassPermissions'
       const handler = this.permissionHandler
 
+      const effectiveModel = options?.model || this.config.model
+      const effectiveCwd = options?.cwd || this.config.cwd
+
       logger.debug('Claude query starting', {
         sessionId,
         resume: sessionId || 'new',
-        model: this.config.model,
-        cwd: this.config.cwd,
+        model: effectiveModel,
+        cwd: effectiveCwd,
         attachments: attachments?.length || 0,
         permissionMode: this.config.permissions?.defaultMode,
         isBypass,
@@ -68,13 +73,15 @@ export class ClaudeAgent implements Agent {
       const q = query({
         prompt: queryPrompt,
         options: {
-          model: this.config.model,
-          cwd: this.config.cwd,
+          model: effectiveModel,
+          cwd: effectiveCwd,
           permissionMode: this.config.permissions?.defaultMode,
           allowDangerouslySkipPermissions: isBypass || undefined,
           systemPrompt: this.config.systemPrompt,
           settingSources: this.config.settingSources,
           resume: sessionId || undefined,
+          // 传递 MCP 服务器配置
+          mcpServers: this.mcpServers || this.config.mcpServers,
           // 传递 settings 以跳过危险模式权限提示对话框（bypassPermissions 模式需要）
           // 使用配置中的权限规则（来自 ~/.claude/settings.json 或 config.jsonc）
           // 并添加当前工作目录到权限范围
@@ -84,15 +91,15 @@ export class ClaudeAgent implements Agent {
               ...(this.config.permissions || {}),
               // 确保 allow 包含通配符规则，如 Edit(*), Write(*)
               allow: [
-                ...(this.config.permissions?.allow || []).map((rule: string) => 
+                ...(this.config.permissions?.allow || []).map((rule: string) =>
                   rule.includes('(') ? rule : `${rule}(*)`
                 ),
               ],
-              additionalDirectories: this.config.cwd ? [this.config.cwd] : [],
+              additionalDirectories: effectiveCwd ? [effectiveCwd] : [],
             },
           } : undefined,
           // bypassPermissions 模式下，添加额外的允许访问目录
-          additionalDirectories: isBypass && this.config.cwd ? [this.config.cwd] : undefined,
+          additionalDirectories: isBypass && effectiveCwd ? [effectiveCwd] : undefined,
           // 始终启用权限回调，用于处理特殊情况（如 .claude/skills/ 目录）
           canUseTool: handler
             ? async (toolName, input, opts) => {
@@ -362,6 +369,17 @@ export class ClaudeAgent implements Agent {
   /** 设置权限处理回调（由 Engine 注入） */
   setPermissionHandler(handler: PermissionHandler): void {
     this.permissionHandler = handler
+  }
+
+  /** 设置 MCP 服务器配置 */
+  setMcpServers(servers: Record<string, McpServerConfig>): void {
+    this.mcpServers = servers
+    logger.info('MCP servers updated', { count: Object.keys(servers).length })
+  }
+
+  /** 获取当前 MCP 服务器配置 */
+  getMcpServers(): Record<string, McpServerConfig> | undefined {
+    return this.mcpServers || this.config.mcpServers
   }
 
   /** 追加系统提示内容 */

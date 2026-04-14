@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, unlink
 import { isAbsolute, resolve, join } from 'path'
 import { homedir } from 'os'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'http'
-import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, PermissionResult, StreamingController, DirCardData, StatusCardData, SessionListCardData, SkillsCardData, AgentEvent } from './types.js'
+import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, PermissionResult, StreamingController, DirCardData, StatusCardData, SessionListCardData, SkillsCardData, AgentEvent, McpServerConfig } from './types.js'
 import { SessionManager } from './session.js'
 import { parseCommand, getHelpText } from './command.js'
 import { logger } from '../utils/logger.js'
@@ -75,10 +75,26 @@ export class Engine {
     platform: string
     chatId: string
   }>()
-  /** 本次会话自动允许所有权限的 chat（用户点了“允许所有”后记录） */
+  /** 本次会话自动允许所有权限的 chat（用户点了”允许所有”后记录） */
   private autoApproveChats = new Set<string>()
   /** 当前活跃的 chatKey（用于生成独立 outbox 目录） */
   private activeChatKey?: string
+  /** per-chat 模型设置（chatKey → model） */
+  private chatModels = new Map<string, string>()
+  /** per-chat 工作目录设置（chatKey → workDir） */
+  private chatWorkDirs = new Map<string, string>()
+  /** 用户添加的自定义模型列表（持久化到 .ptrs/models.json） */
+  private savedModels: string[] = []
+  /** MCP 服务器是否已启用 */
+  private mcpEnabled = false
+  /** 已加载的 MCP 服务器配置 */
+  private mcpServers: Record<string, McpServerConfig> = {}
+  /** 内置模型列表 */
+  private static readonly BUILTIN_MODELS = [
+    { key: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
+    { key: 'claude-opus-4-6', label: 'Opus 4.6' },
+    { key: 'claude-haiku-4-5-20251001', label: 'Haiku 4.5' },
+  ]
   
   constructor(config: EngineConfig) {
     this.sessions = new SessionManager()
@@ -123,6 +139,7 @@ export class Engine {
       mkdirSync(this.ptrsDir, { recursive: true })
     }
     this.restoreLastChatContext()
+    this.loadPerChatSettings()
 
     // 启动内嵌 API Server
     this.startApiServer()
@@ -187,25 +204,49 @@ export class Engine {
   }
 
   /** 获取目录卡片数据（实现 CardDataProvider 接口） */
-  getDirCardData(_chatId: string): DirCardData {
+  getDirCardData(chatId: string): DirCardData {
     const project = this.getCurrentProject()
     const history = this.dirHistory.list(project)
+    // 尝试查找 per-chat workDir
+    let currentDir = this.currentWorkDir
+    for (const [key, val] of this.chatWorkDirs) {
+      if (key.endsWith(`:${chatId}`) || key === chatId) {
+        currentDir = val
+        break
+      }
+    }
     return {
-      currentDir: this.currentWorkDir,
+      currentDir,
       history,
     }
   }
 
   /** 获取状态卡片数据（实现 CardDataProvider 接口） */
-  getStatusCardData(_chatId: string): StatusCardData {
+  getStatusCardData(chatId: string): StatusCardData {
     const platformNames = Array.from(this.platforms.keys())
     const sessionCount = this.sessions.size
     const uptime = Math.floor((Date.now() - this.startTime.getTime()) / 1000)
 
+    // 尝试查找 per-chat model（chatId 可能带 platform 前缀，也可能不带）
+    let model = this.currentModel
+    let workDir = this.currentWorkDir
+    for (const [key, val] of this.chatModels) {
+      if (key.endsWith(`:${chatId}`) || key === chatId) {
+        model = val
+        break
+      }
+    }
+    for (const [key, val] of this.chatWorkDirs) {
+      if (key.endsWith(`:${chatId}`) || key === chatId) {
+        workDir = val
+        break
+      }
+    }
+
     return {
-      model: this.currentModel,
+      model,
       mode: this.currentMode,
-      workDir: this.currentWorkDir,
+      workDir,
       platformNames,
       sessionCount,
       uptime,
@@ -702,46 +743,25 @@ export class Engine {
 
   /** 构建统一消息的 HTML 内容（Telegram） */
   private buildUnifiedHtml(state: ChatMessageState): string {
-    const parts: string[] = []
-      
-    // 计算时间
-    const elapsed = state.startTime
-      ? Math.round((Date.now() - state.startTime.getTime()) / 1000)
-      : 0
-      
+    const TG_LIMIT = 4000 // Telegram 4096 预留安全边距
+
     // 检查是否有实质内容
     const hasContent = state.thinkingContent ||
                        state.textContent ||
                        state.visibleTools.length > 0
-          
-    // 如果没有实质内容，显示占位消息（纯文本）
+
     if (!hasContent) {
       return '🤔 思考中...'
     }
-      
-    // 区域1: thinking（流式阶段用普通 blockquote，确保编辑时内容实时更新）
-    if (state.thinkingContent) {
-      const elapsedSec = state.thinkingStartTime
-        ? Math.floor((Date.now() - state.thinkingStartTime.getTime()) / 1000)
-        : 0
-      const escapedThinking = this.escapeHtml(state.thinkingContent)
-      // 限制 thinking 长度，为其他区域预留空间
-      const maxThinkingLen = 1500
-      const truncatedThinking = escapedThinking.length > maxThinkingLen
-        ? escapedThinking.slice(0, maxThinkingLen) + '...'
-        : escapedThinking
-      // 流式阶段用普通 blockquote，确保编辑时内容实时更新
-      parts.push(`<blockquote>💭 思考过程 (${elapsedSec}s)\n${truncatedThinking}</blockquote>`)
-    }
-      
-    // 区域2: 工具调用列表（最多3条，普通文本显示）
+
+    // 先构建工具区域和文本区域（这些是固定优先级较高的内容）
+    let toolBlock = ''
     const hasTools = state.visibleTools.length > 0
     const hasText = state.textContent
-    
+
     if (hasTools) {
       const toolLines = state.visibleTools.map(tool => {
         const emoji = tool.status === 'pending' ? '🔵' : '🟢'
-        // 优先显示 description，如果没有则显示截断的 input
         let displayText = ''
         if (tool.description) {
           displayText = ` - ${this.escapeHtml(tool.description)}`
@@ -750,29 +770,55 @@ export class Engine {
           displayText = ` - ${this.escapeHtml(truncatedInput)}`
         }
         return `${emoji} ${this.escapeHtml(tool.name)}${displayText}`
-      }).join('\n')  // 每行之间换行
-      // 使用普通文本，不用 blockquote，避免宽度问题
-      parts.push(`\n\n${toolLines}`)
+      }).join('\n')
+      toolBlock = `\n\n${toolLines}`
     }
-      
-    // 区域3: 文本内容
+
+    let textBlock = ''
     if (hasText) {
-      // 如果有工具区域，在工具后添加分割线
+      const converted = this.markdownToHtml(state.textContent)
       if (hasTools) {
-        parts.push(`\n\n${'—'.repeat(16)}\n\n` + this.markdownToHtml(state.textContent))
+        textBlock = `\n\n${'—'.repeat(16)}\n\n` + converted
       } else {
-        parts.push('\n\n' + this.markdownToHtml(state.textContent))
+        textBlock = '\n\n' + converted
       }
     }
-  
-    let result = parts.join('').trim()
-    
-    // 确保不超过 Telegram 消息长度限制（4096 字符，预留安全边距）
-    const MAX_LENGTH = 4000
-    if (result.length > MAX_LENGTH) {
-      result = result.slice(0, MAX_LENGTH) + '...'
+
+    // 计算 thinking 区域可用空间
+    const otherLen = toolBlock.length + textBlock.length
+    // blockquote 标签开销: <blockquote>💭 思考过程 (XXs)\n...</blockquote> ≈ 50
+    const thinkingOverhead = 50
+    const thinkingBudget = TG_LIMIT - otherLen - thinkingOverhead
+
+    let thinkingBlock = ''
+    if (state.thinkingContent && thinkingBudget > 100) {
+      const elapsedSec = state.thinkingStartTime
+        ? Math.floor((Date.now() - state.thinkingStartTime.getTime()) / 1000)
+        : 0
+      const escapedThinking = this.escapeHtml(state.thinkingContent)
+      const maxLen = Math.min(Math.max(thinkingBudget, 200), 1500)
+      const truncated = escapedThinking.length > maxLen
+        ? escapedThinking.slice(0, maxLen) + '...'
+        : escapedThinking
+      thinkingBlock = `<blockquote>💭 思考过程 (${elapsedSec}s)\n${truncated}</blockquote>`
     }
-    
+
+    let result = (thinkingBlock + toolBlock + textBlock).trim()
+
+    // 如果仍然超长（文本区域本身就很长），从文本区域末尾截断
+    if (result.length > TG_LIMIT) {
+      // 保留 thinking + tool 不变，只截断文本区域
+      const available = TG_LIMIT - thinkingBlock.length - toolBlock.length - 20
+      if (available > 100 && hasText) {
+        const converted = this.markdownToHtml(state.textContent)
+        const truncatedText = this.truncateHtml(converted, available)
+        textBlock = hasTools
+          ? `\n\n${'—'.repeat(16)}\n\n` + truncatedText
+          : '\n\n' + truncatedText
+        result = (thinkingBlock + toolBlock + textBlock).trim()
+      }
+    }
+
     return result || '...'
   }
 
@@ -966,50 +1012,52 @@ export class Engine {
 
   /** 构建最终消息的 HTML 内容（done 时使用，不含工具行） */
   private buildFinalHtml(state: ChatMessageState, costInfo?: string): string {
-    const parts: string[] = []
-      
-    // 计算时间
-    const elapsed = state.startTime
-      ? Math.round((Date.now() - state.startTime.getTime()) / 1000)
-      : 0
-      
-    // 构建底部成本信息（只显示 cost，没有时间）
-    let costLine = ''
+    const TG_LIMIT = 4000
+
+    // 底部成本信息（最高优先级保留）
+    let costBlock = ''
     if (costInfo) {
-      // costInfo 格式为 "$0.0514 · 497 tokens"，去掉💰图标
-      costLine = costInfo
+      costBlock = `\n\n<i>${this.escapeHtml(costInfo)}</i>`
     }
-      
-    // 区域1: thinking 区域
+
+    // 文本区域
+    let textBlock = ''
+    if (state.textContent) {
+      textBlock = '\n\n' + this.markdownToHtml(state.textContent)
+    }
+
+    // thinking 区域预算：总空间减去文本和成本
+    const thinkingOverhead = 60 // <blockquote expandable>💭 思考过程 (XXs)\n...</blockquote>
+    const fixedLen = costBlock.length + thinkingOverhead
+    // 文本区域也可能需要截断，先算 thinking 最大空间
+    let thinkingBudget = TG_LIMIT - fixedLen - textBlock.length
+
+    let thinkingBlock = ''
     if (state.thinkingContent) {
       const elapsedSec = state.thinkingStartTime
         ? Math.floor((Date.now() - state.thinkingStartTime.getTime()) / 1000)
         : 0
       const escapedThinking = this.escapeHtml(state.thinkingContent)
-      const maxThinkingLen = 1500
-      const truncatedThinking = escapedThinking.length > maxThinkingLen
-        ? escapedThinking.slice(0, maxThinkingLen) + '...'
+      // thinking 至少给 200 字符，最多 1500
+      const maxLen = Math.min(Math.max(thinkingBudget, 200), 1500)
+      const truncated = escapedThinking.length > maxLen
+        ? escapedThinking.slice(0, maxLen) + '...'
         : escapedThinking
-      parts.push(`<blockquote expandable>💭 思考过程 (${elapsedSec}s)\n${truncatedThinking}</blockquote>`)
+      thinkingBlock = `<blockquote expandable>💭 思考过程 (${elapsedSec}s)\n${truncated}</blockquote>`
     }
-      
-    // 区域2: 文本内容
-    if (state.textContent) {
-      parts.push('\n\n' + this.markdownToHtml(state.textContent))
+
+    let result = (thinkingBlock + textBlock + costBlock).trim()
+
+    // 如果仍然超长，从文本区域截断（保留 thinking 折叠块和 costBlock 完整）
+    if (result.length > TG_LIMIT) {
+      const available = TG_LIMIT - thinkingBlock.length - costBlock.length - 10
+      if (available > 100 && state.textContent) {
+        const converted = this.markdownToHtml(state.textContent)
+        textBlock = '\n\n' + this.truncateHtml(converted, available)
+        result = (thinkingBlock + textBlock + costBlock).trim()
+      }
     }
-  
-    // 区域3: 成本信息（最底部，普通文本）- 只在有 costInfo 时显示
-    if (costLine) {
-      parts.push(`\n\n<i>${this.escapeHtml(costLine)}</i>`)
-    }
-  
-    let result = parts.join('').trim()
-  
-    const MAX_LENGTH = 4000
-    if (result.length > MAX_LENGTH) {
-      result = result.slice(0, MAX_LENGTH) + '...'
-    }
-  
+
     return result || '✅ 完成'
   }
 
@@ -1218,6 +1266,46 @@ export class Engine {
     return result
   }
 
+  /** 安全截断 HTML 文本，确保标签闭合不被破坏 */
+  private truncateHtml(html: string, maxLen: number): string {
+    if (html.length <= maxLen) return html
+
+    // 在 maxLen 处截断，然后回退到最近的安全位置（不在标签内部）
+    let cutPoint = maxLen - 3 // 留 '...' 的空间
+    // 如果截断点在 HTML 标签内部（< 之后但 > 之前），回退到 < 之前
+    const lastOpenBracket = html.lastIndexOf('<', cutPoint)
+    const lastCloseBracket = html.lastIndexOf('>', cutPoint)
+    if (lastOpenBracket > lastCloseBracket) {
+      // 截断点在未闭合的标签内，回退
+      cutPoint = lastOpenBracket
+    }
+
+    let truncated = html.slice(0, cutPoint) + '...'
+
+    // 修复未闭合的标签：收集已打开但未关闭的标签
+    const openTags: string[] = []
+    const tagRegex = /<\/?([a-zA-Z][a-zA-Z0-9]*)[^>]*>/g
+    let match: RegExpExecArray | null
+    while ((match = tagRegex.exec(truncated)) !== null) {
+      const [fullMatch, tagName] = match
+      const tag = tagName.toLowerCase()
+      if (fullMatch.startsWith('</')) {
+        // 闭合标签：从栈中弹出最近的匹配
+        const idx = openTags.lastIndexOf(tag)
+        if (idx !== -1) openTags.splice(idx, 1)
+      } else if (!fullMatch.endsWith('/>')) {
+        // 开启标签（非自闭合）
+        openTags.push(tag)
+      }
+    }
+
+    // 倒序关闭未闭合的标签
+    for (let i = openTags.length - 1; i >= 0; i--) {
+      truncated += `</${openTags[i]}>`
+    }
+
+    return truncated
+  }
   /** 处理 Skill 调用 */
   private async handleSkill(msg: PlatformMessage, skill: Skill, args: string): Promise<void> {
     const platform = this.platforms.get(msg.platform)
@@ -1340,7 +1428,8 @@ export class Engine {
           }
           await this.handleAgentEvent(platform, msg.chatId, event, null, accumulatedText)
         },
-        msg.attachments
+        msg.attachments,
+        { model: this.getEffectiveModel(chatKey), cwd: this.getEffectiveWorkDir(chatKey) }
       )
 
       // 检查是否被用户停止
@@ -1439,9 +1528,9 @@ export class Engine {
         const statusLines = [
           '✅ 新会话已创建',
           '',
-          `📁 目录: ${this.currentWorkDir}`,
+          `📁 目录: ${this.getEffectiveWorkDir(chatKey)}`,
           `🔧 模式: ${this.currentMode}`,
-          `🤖 模型: ${this.currentModel}`,
+          `🤖 模型: ${this.getEffectiveModel(chatKey)}`,
         ]
         const statusMessage = statusLines.join('\n')
 
@@ -1532,7 +1621,7 @@ export class Engine {
         break
 
       case 'dir':
-        await this.handleDirCommand(platform, chatId, args)
+        await this.handleDirCommand(platform, chatId, chatKey, args)
         break
 
       case 'switch':
@@ -1610,28 +1699,44 @@ export class Engine {
         break
 
       case 'model':
-        if (args) {
-          this.currentModel = args
-          // 同步到 Agent
-          for (const [, agent] of this.agents) {
-            if (agent.setModel) agent.setModel(args)
+        if (args === '__reset__') {
+          // 恢复全局默认
+          this.chatModels.delete(chatKey)
+          this.persistPerChatSettings()
+          logger.info('Model reset to global default', { chatKey, model: this.currentModel })
+          await platform.send(chatId, `✅ 已恢复全局默认模型: ${this.currentModel}`)
+        } else if (args) {
+          // 设置 per-chat 模型
+          this.chatModels.set(chatKey, args)
+          // 如果是新模型（不在内置列表和已保存列表中），保存为自定义模型
+          const builtinKeys = new Set(Engine.BUILTIN_MODELS.map(m => m.key))
+          if (!builtinKeys.has(args) && !this.savedModels.includes(args)) {
+            this.savedModels.push(args)
           }
-          logger.info('Model changed', { model: args })
-          await platform.send(chatId, `✅ 模型已设置为: ${args}`)
+          this.persistPerChatSettings()
+          logger.info('Model changed (per-chat)', { chatKey, model: args })
+          await platform.send(chatId, `✅ 当前对话模型已设置为: ${args}`)
         } else {
-          const commonModels = [
-            { key: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
-            { key: 'claude-opus-4-6', label: 'Opus 4.6' },
-            { key: 'claude-haiku-4-5-20251001', label: 'Haiku 4.5' },
-          ]
+          const currentModel = this.getEffectiveModel(chatKey)
+          const allModels = this.getAllModels()
 
-          let modelText = `📊 *当前模型*\n▶️ ${this.currentModel}\n\n*可用模型:*`
+          let modelText = `📊 *当前对话模型*\n▶️ ${currentModel}`
+          if (this.chatModels.has(chatKey)) {
+            modelText += ` (独立设置)`
+          } else {
+            modelText += ` (全局默认)`
+          }
+          modelText += `\n\n*可用模型:*`
 
           // 构建 InlineKeyboard
           const keyboard: { text: string; callbackData: string }[][] = []
-          for (const model of commonModels) {
-            const label = model.key === this.currentModel ? `✓ ${model.label}` : model.label
+          for (const model of allModels) {
+            const label = model.key === currentModel ? `✓ ${model.label}` : model.label
             keyboard.push([{ text: label, callbackData: `/model ${model.key}` }])
+          }
+          // 如果有独立设置，添加"恢复默认"按钮
+          if (this.chatModels.has(chatKey)) {
+            keyboard.push([{ text: '↩ 恢复全局默认', callbackData: `/model __reset__` }])
           }
 
           await platform.send(chatId, modelText, {
@@ -1645,9 +1750,9 @@ export class Engine {
         const session = this.sessions.get(platform.name, chatId)
         const isActive = this.activeChats.has(chatKey)
         let statusText = '📊 *当前状态*\n\n'
-        statusText += `🤖 模型: ${this.currentModel}\n`
+        statusText += `🤖 模型: ${this.getEffectiveModel(chatKey)}${this.chatModels.has(chatKey) ? ' (独立)' : ' (全局)'}\n`
         statusText += `🔒 模式: ${this.currentMode}\n`
-        statusText += `📁 目录: ${this.currentWorkDir}\n`
+        statusText += `📁 目录: ${this.getEffectiveWorkDir(chatKey)}${this.chatWorkDirs.has(chatKey) ? ' (独立)' : ' (全局)'}\n`
         statusText += `💬 对话中: ${isActive ? '是' : '否'}\n\n`
         if (session) {
           statusText += `*会话信息*\n`
@@ -1683,6 +1788,10 @@ export class Engine {
         } else {
           await platform.send(chatId, '当前平台不支持此功能')
         }
+        break
+
+      case 'mcp':
+        await this.handleMcpCommand(platform, chatId, args)
         break
     }
   }
@@ -1721,32 +1830,44 @@ export class Engine {
 
       case 'model':
         if (args) {
-          this.currentModel = args
-          // 同步到 Agent
-          for (const [, agent] of this.agents) {
-            if (agent.setModel) agent.setModel(args)
+          const cardChatKey = `${platformName}:${chatId}`
+          if (args === '__reset__') {
+            this.chatModels.delete(cardChatKey)
+          } else {
+            this.chatModels.set(cardChatKey, args)
+            const builtinKeys = new Set(Engine.BUILTIN_MODELS.map(m => m.key))
+            if (!builtinKeys.has(args) && !this.savedModels.includes(args)) {
+              this.savedModels.push(args)
+            }
           }
-          logger.info('Card action: Model changed', { model: args })
+          this.persistPerChatSettings()
+          logger.info('Card action: Model changed', { chatKey: cardChatKey, model: args })
         }
         break
 
       case 'dir':
-        // 处理目录切换命令
+        // 处理目录切换命令（per-chat）
         if (args) {
+          const dirChatKey = `${platformName}:${chatId}`
           const parts = args.split(' ')
           const subCmd = parts[0]
           const subArgs = parts.slice(1).join(' ')
 
-          if (subCmd === 'select' && subArgs) {
+          if (subCmd === '__reset__') {
+            this.chatWorkDirs.delete(dirChatKey)
+            this.persistPerChatSettings()
+            logger.info('Card action: WorkDir reset', { chatKey: dirChatKey })
+          } else if (subCmd === 'select' && subArgs) {
             // act:/dir select N - 选择历史记录中的第 N 个目录
             const index = parseInt(subArgs, 10)
             if (!isNaN(index) && index > 0) {
               const project = this.getCurrentProject()
               const dir = this.dirHistory.get(project, index)
               if (dir && existsSync(dir)) {
-                this.setWorkDir(dir)
+                this.chatWorkDirs.set(dirChatKey, dir)
                 this.dirHistory.add(project, dir)
-                logger.info('Card action: Directory changed', { dir })
+                this.persistPerChatSettings()
+                logger.info('Card action: Directory changed (per-chat)', { chatKey: dirChatKey, dir })
               }
             }
           }
@@ -1769,6 +1890,123 @@ export class Engine {
         }
         break
     }
+  }
+
+  /** 处理 /mcp 命令 */
+  private async handleMcpCommand(platform: Platform, chatId: string, args?: string): Promise<void> {
+    const arg = args?.trim().toLowerCase()
+
+    if (arg === 'on') {
+      // 加载并启用 MCP 服务器
+      this.mcpServers = this.loadMcpServersFromSettings()
+      const count = Object.keys(this.mcpServers).length
+      if (count === 0) {
+        await platform.send(chatId, '⚠️ 未找到任何 MCP 服务器配置\n\n💡 请在以下位置配置 mcpServers:\n• `~/.claude/settings.json`\n• `~/.claude/settings.local.json`\n• `.claude/settings.json`\n• `.claude/settings.local.json`', { parseMode: 'Markdown' })
+        return
+      }
+      this.mcpEnabled = true
+      // 同步到所有 Agent
+      for (const [, agent] of this.agents) {
+        if (agent.setMcpServers) agent.setMcpServers(this.mcpServers)
+      }
+      const names = Object.keys(this.mcpServers).map(n => `  • \`${n}\``).join('\n')
+      await platform.send(chatId, `✅ 已启用 ${count} 个 MCP 服务器:\n${names}`, { parseMode: 'Markdown' })
+    } else if (arg === 'off') {
+      // 禁用 MCP 服务器
+      this.mcpEnabled = false
+      this.mcpServers = {}
+      for (const [, agent] of this.agents) {
+        if (agent.setMcpServers) agent.setMcpServers({})
+      }
+      await platform.send(chatId, '✅ 已禁用所有 MCP 服务器')
+    } else {
+      // 列出 MCP 服务器
+      const allServers = this.loadMcpServersFromSettings()
+      const count = Object.keys(allServers).length
+      const enabledCount = Object.keys(this.mcpServers).length
+
+      let text = `🔌 *MCP 服务器*\n\n`
+      text += `状态: ${this.mcpEnabled ? '✅ 已启用' : '❌ 未启用'}`
+      if (this.mcpEnabled) {
+        text += ` (${enabledCount} 个)`
+      }
+      text += `\n`
+
+      if (count === 0) {
+        text += `\n未找到任何 MCP 服务器配置`
+        text += `\n\n💡 请在 Claude Code 设置文件中配置 \`mcpServers\``
+      } else {
+        text += `\n*已配置的服务器 (${count}):*\n`
+        for (const [name, config] of Object.entries(allServers)) {
+          const isEnabled = name in this.mcpServers
+          const status = isEnabled ? '🟢' : '⚪'
+          let detail = ''
+          if ('command' in config) {
+            detail = `stdio: ${config.command}`
+          } else if ('url' in config) {
+            detail = `${config.type}: ${config.url}`
+          }
+          text += `${status} \`${name}\`${detail ? ` — ${detail}` : ''}\n`
+        }
+      }
+
+      // InlineKeyboard 按钮
+      const keyboard: { text: string; callbackData: string }[][] = []
+      if (count > 0) {
+        if (this.mcpEnabled) {
+          keyboard.push([{ text: '🔴 禁用所有', callbackData: '/mcp off' }])
+        } else {
+          keyboard.push([{ text: '🟢 启用所有', callbackData: '/mcp on' }])
+        }
+      }
+
+      await platform.send(chatId, text, {
+        parseMode: 'Markdown',
+        inlineKeyboard: keyboard.length > 0 ? keyboard : undefined,
+      })
+    }
+  }
+
+  /** 从 Claude Code 设置文件加载 MCP 服务器配置 */
+  private loadMcpServersFromSettings(): Record<string, McpServerConfig> {
+    const servers: Record<string, McpServerConfig> = {}
+    const home = homedir()
+
+    // 需要搜索的设置文件路径（按优先级）
+    const settingsPaths = [
+      // ~/.claude.json（Claude Code 主配置，顶层 mcpServers）
+      { path: join(home, '.claude.json'), key: 'mcpServers' },
+      // Claude Code settings 文件
+      { path: join(home, '.claude', 'settings.json'), key: 'mcpServers' },
+      { path: join(home, '.claude', 'settings.local.json'), key: 'mcpServers' },
+      // 项目级设置
+      { path: join(this.currentWorkDir, '.claude', 'settings.json'), key: 'mcpServers' },
+      { path: join(this.currentWorkDir, '.claude', 'settings.local.json'), key: 'mcpServers' },
+    ]
+
+    for (const { path: settingsPath, key } of settingsPaths) {
+      if (!existsSync(settingsPath)) continue
+      try {
+        const content = readFileSync(settingsPath, 'utf-8')
+        const settings = JSON.parse(content) as Record<string, unknown>
+        const mcpServers = settings[key] as Record<string, McpServerConfig> | undefined
+        if (mcpServers && typeof mcpServers === 'object') {
+          for (const [name, config] of Object.entries(mcpServers)) {
+            // 跳过空对象
+            if (!config || typeof config !== 'object' || Object.keys(config).length === 0) continue
+            servers[name] = config
+          }
+          logger.debug('Loaded MCP servers from settings', {
+            path: settingsPath,
+            count: Object.keys(mcpServers).length,
+          })
+        }
+      } catch (error) {
+        logger.error('Failed to load MCP settings', { path: settingsPath, error: String(error) })
+      }
+    }
+
+    return servers
   }
 
   /** 获取可用技能列表 */
@@ -1848,22 +2086,28 @@ export class Engine {
     }
   }
 
-  /** 处理 /dir 命令 */
-  private async handleDirCommand(platform: Platform, chatId: string, args?: string): Promise<void> {
+  /** 处理 /dir 命令（per-chat 工作目录） */
+  private async handleDirCommand(platform: Platform, chatId: string, chatKey: string, args?: string): Promise<void> {
     const project = this.getCurrentProject()
+    const currentDir = this.getEffectiveWorkDir(chatKey)
+    const isCustom = this.chatWorkDirs.has(chatKey)
 
     // 无参数 - 显示当前目录和历史
     if (!args) {
       const history = this.dirHistory.list(project)
 
-      // 其他平台使用 inlineKeyboard
-      let dirText = `📁 *当前工作目录*\n\`${this.currentWorkDir}\``
+      let dirText = `📁 *当前工作目录*\n\`${currentDir}\``
+      if (isCustom) {
+        dirText += ` (独立设置)`
+      } else {
+        dirText += ` (全局默认)`
+      }
       const keyboard: { text: string; callbackData: string }[][] = []
 
-      if (history.length > 1) {
+      if (history.length > 0) {
         dirText += `\n\n*历史记录:*`
         history.forEach((dir, i) => {
-          const isCurrent = dir === this.currentWorkDir
+          const isCurrent = dir === currentDir
           if (isCurrent) {
             dirText += `\n▶️ \`${dir}\``
           } else {
@@ -1873,10 +2117,24 @@ export class Engine {
         })
       }
 
+      // 如果有独立设置，添加"恢复默认"按钮
+      if (isCustom) {
+        keyboard.push([{ text: '↩ 恢复全局默认', callbackData: `/dir __reset__` }])
+      }
+
       await platform.send(chatId, dirText, {
         parseMode: 'Markdown',
         inlineKeyboard: keyboard.length > 0 ? keyboard : undefined
       })
+      return
+    }
+
+    // 恢复全局默��
+    if (args.trim() === '__reset__') {
+      this.chatWorkDirs.delete(chatKey)
+      this.persistPerChatSettings()
+      logger.info('WorkDir reset to global default', { chatKey, workDir: this.currentWorkDir })
+      await platform.send(chatId, `✅ 已恢复全局默认目录: ${this.currentWorkDir}`)
       return
     }
 
@@ -1893,10 +2151,10 @@ export class Engine {
       args = dir
     }
 
-    // 解析路径（支持相对路径）
+    // 解析路径（支持相对路径，基于当前 chat 的有效目录）
     let newDir = args
     if (!isAbsolute(newDir)) {
-      newDir = resolve(this.currentWorkDir, newDir)
+      newDir = resolve(currentDir, newDir)
     }
 
     // 验证目录是否存在
@@ -1905,15 +2163,16 @@ export class Engine {
       return
     }
 
-    // 切换目录
-    this.setWorkDir(newDir)
+    // 设置 per-chat 工作目录
+    this.chatWorkDirs.set(chatKey, newDir)
     this.dirHistory.add(project, newDir)
+    this.persistPerChatSettings()
 
     // 清理会话（参考 cc-connect）
     this.sessions.clear(platform.name, chatId)
 
-    logger.info('Working directory changed', { workDir: newDir })
-    await platform.send(chatId, `✅ 工作目录已切换为: ${newDir}`)
+    logger.info('Working directory changed (per-chat)', { chatKey, workDir: newDir })
+    await platform.send(chatId, `✅ 当前对话工作目录已切换为: ${newDir}`)
   }
 
   /** 启动 outbox 目录监控 */
@@ -2183,6 +2442,77 @@ export class Engine {
     } catch {
       // ignore
     }
+  }
+
+  /** 启动内嵌 API Server */
+
+  /** 加载持久化的 per-chat 设置（模型 + 工作目录） */
+  private loadPerChatSettings(): void {
+    const file = join(this.ptrsDir, 'models.json')
+    if (!existsSync(file)) return
+    try {
+      const data = JSON.parse(readFileSync(file, 'utf-8'))
+      if (Array.isArray(data.models)) {
+        this.savedModels = data.models
+      }
+      // 恢复 per-chat 模型设置
+      if (data.chatModels && typeof data.chatModels === 'object') {
+        for (const [k, v] of Object.entries(data.chatModels)) {
+          if (typeof v === 'string') this.chatModels.set(k, v)
+        }
+      }
+      // 恢复 per-chat 工作目录设置
+      if (data.chatWorkDirs && typeof data.chatWorkDirs === 'object') {
+        for (const [k, v] of Object.entries(data.chatWorkDirs)) {
+          if (typeof v === 'string' && existsSync(v)) this.chatWorkDirs.set(k, v)
+        }
+      }
+      logger.info('Loaded per-chat settings', {
+        models: this.savedModels.length,
+        chatModels: this.chatModels.size,
+        chatWorkDirs: this.chatWorkDirs.size,
+      })
+    } catch {
+      // ignore
+    }
+  }
+
+  /** 持久化 per-chat 设置 */
+  private persistPerChatSettings(): void {
+    try {
+      const data = {
+        models: this.savedModels,
+        chatModels: Object.fromEntries(this.chatModels),
+        chatWorkDirs: Object.fromEntries(this.chatWorkDirs),
+      }
+      writeFileSync(join(this.ptrsDir, 'models.json'), JSON.stringify(data, null, 2))
+    } catch (e) {
+      logger.error('Failed to persist per-chat settings', { error: String(e) })
+    }
+  }
+
+  /** 获取指定 chat 的有效模型（per-chat > 全局默认） */
+  private getEffectiveModel(chatKey: string): string {
+    return this.chatModels.get(chatKey) || this.currentModel
+  }
+
+  /** 获取指定 chat 的有效工作目录（per-chat > 全局默认） */
+  private getEffectiveWorkDir(chatKey: string): string {
+    return this.chatWorkDirs.get(chatKey) || this.currentWorkDir
+  }
+
+  /** 获取全部可选模型列表（内置 + 自定义，去重） */
+  private getAllModels(): Array<{ key: string; label: string }> {
+    const builtinKeys = new Set(Engine.BUILTIN_MODELS.map(m => m.key))
+    const models = [...Engine.BUILTIN_MODELS]
+    for (const m of this.savedModels) {
+      if (!builtinKeys.has(m)) {
+        // 自定义模型：从 key 生成简短 label
+        const label = m.replace(/^claude-/, '').replace(/-\d{8}$/, '')
+        models.push({ key: m, label })
+      }
+    }
+    return models
   }
 
   /** 启动内嵌 API Server */
