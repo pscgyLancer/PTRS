@@ -324,6 +324,7 @@ export type CommandType =
   | 'menu'
   | 'mcp'
   | 'whoami'
+  | 'chatlog'
 
 /** 命令解析结果 */
 export interface ParsedCommand {

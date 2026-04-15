@@ -32,6 +32,13 @@ const levelColors: Record<LogLevel, string> = {
 
 const resetColor = '\x1b[0m'
 
+/** 日志条目（环形缓冲区用） */
+export interface LogEntry {
+  time: string
+  level: LogLevel
+  line: string
+}
+
 /** 日志记录器 */
 class Logger {
   private level: LogLevel
@@ -39,6 +46,9 @@ class Logger {
   private maxSize: number
   private fileStream?: ReturnType<typeof createWriteStream>
   private currentSize: number = 0
+  /** 内存环形缓冲区 */
+  private ringBuffer: LogEntry[] = []
+  private ringMaxSize = 500
 
   constructor(config: LoggerConfig = {}) {
     this.level = config.level || 'info'
@@ -123,9 +133,16 @@ class Logger {
 
   /** 输出日志 */
   private log(level: LogLevel, msg: string, attrs?: Record<string, unknown>): void {
-    if (levelPriority[level] < levelPriority[this.level]) return
-
     const line = this.formatMessage(level, msg, attrs)
+    const time = this.formatTime()
+
+    // 写入环形缓冲区（不受 level 过滤影响，全量记录）
+    if (this.ringBuffer.length >= this.ringMaxSize) {
+      this.ringBuffer.shift()
+    }
+    this.ringBuffer.push({ time, level, line })
+
+    if (levelPriority[level] < levelPriority[this.level]) return
 
     // 输出到终端（带颜色）
     const colorLine = `${levelColors[level]}${line}${resetColor}`
@@ -158,6 +175,19 @@ class Logger {
   /** 关闭日志 */
   close(): void {
     this.fileStream?.end()
+  }
+
+  /** 获取最近的日志条目，按级别过滤 */
+  getRecentLogs(minLevel: LogLevel = 'info', limit = 50): LogEntry[] {
+    const minPriority = levelPriority[minLevel]
+    return this.ringBuffer
+      .filter(e => levelPriority[e.level] >= minPriority)
+      .slice(-limit)
+  }
+
+  /** 清空环形缓冲区 */
+  clearBuffer(): void {
+    this.ringBuffer = []
   }
 }
 

@@ -1798,6 +1798,33 @@ export class Engine {
         await platform.send(chatId, await this.getSkillsText(), { parseMode: 'Markdown' })
         break
 
+      case 'chatlog': {
+        // 查看运行日志
+        const validLevels = ['debug', 'info', 'warn', 'error'] as const
+        type LLevel = typeof validLevels[number]
+        const minLevel: LLevel = args && validLevels.includes(args.toLowerCase() as LLevel)
+          ? args.toLowerCase() as LLevel
+          : 'info'
+
+        const entries = logger.getRecentLogs(minLevel, 50)
+        if (entries.length === 0) {
+          await platform.send(chatId, `ℹ️ 暂无 ${minLevel}+ 级别的日志`)
+          break
+        }
+
+        const header = `📋 *运行日志* (${minLevel}+, 最近 ${entries.length} 条)\n`
+        const body = entries.map(e => e.line).join('\n')
+
+        const logText = header + '```\n' + body + '\n```'
+        const maxLen = 4000
+        const finalText = logText.length > maxLen
+          ? header + '```\n' + body.slice(-(maxLen - header.length - 10)) + '\n```'
+          : logText
+
+        await platform.send(chatId, finalText, { parseMode: 'Markdown' })
+        break
+      }
+
       case 'clear':
         this.sessions.clear(platform.name, chatId)
         this.autoApproveChats.delete(`${platform.name}:${chatId}`)

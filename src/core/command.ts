@@ -21,6 +21,7 @@ const COMMANDS: CommandType[] = [
   'menu',
   'mcp',
   'whoami',
+  'chatlog',
 ]
 
 /** 无需权限检查的命令 */
@@ -86,5 +87,9 @@ export function getHelpText(): string {
   /whoami            - 查看当前用户 ID
   /status            - 查看当前会话状态
   /skills            - 列出可用技能/工具
+  /chatlog [level]   - 查看运行日志
+                       /chatlog          - 显示最近日志 (info+)
+                       /chatlog debug    - 显示 debug 及以上
+                       /chatlog error    - 仅显示 error
   /help              - 显示此帮助`
 }
