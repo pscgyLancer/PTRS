@@ -7,7 +7,7 @@ import { homedir } from 'os'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'http'
 import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, PermissionResult, StreamingController, DirCardData, StatusCardData, SessionListCardData, SkillsCardData, McpCardData, AgentEvent, McpServerConfig } from './types.js'
 import { SessionManager } from './session.js'
-import { parseCommand, getHelpText } from './command.js'
+import { parseCommand, getHelpText, isPublicCommand } from './command.js'
 import { logger } from '../utils/logger.js'
 import { DirHistory } from './dir-history.js'
 import { SkillRegistry, buildSkillInvocationPrompt, type Skill } from './skill.js'
@@ -495,11 +495,19 @@ export class Engine {
       content: msg.content.slice(0, 50) + (msg.content.length > 50 ? '...' : '')
     })
 
+    // 公开命令（无需权限检查）
+    const preCmd = parseCommand(msg.content)
+    if (preCmd.isCommand && isPublicCommand(preCmd.type!)) {
+      logger.info('Public command received', { type: preCmd.type, args: preCmd.args })
+      await this.handleCommand(msg, preCmd.type!, preCmd.args)
+      return
+    }
+
     // 检查用户权限
     const platformConfig = this.appConfig.platforms[msg.platform as 'telegram' | 'feishu']
-    if (platformConfig?.allowedUsers?.length && !platformConfig.allowedUsers.includes(msg.userId)) {
+    if (!platformConfig?.allowedUsers?.length || !platformConfig.allowedUsers.includes(msg.userId)) {
       logger.warn('Access denied', { platform: msg.platform, userId: msg.userId })
-      await platform.send(msg.chatId, '无权限访问')
+      await platform.send(msg.chatId, '无权限访问，你的用户 ID: ' + msg.userId)
       return
     }
 
@@ -1956,6 +1964,10 @@ export class Engine {
 
       case 'mcp':
         await this.handleMcpCommand(platform, chatId, args)
+        break
+
+      case 'whoami':
+        await platform.send(chatId, `用户 ID: \`${msg.userId}\`\n平台: ${msg.platform}`, { parseMode: 'Markdown' })
         break
     }
   }

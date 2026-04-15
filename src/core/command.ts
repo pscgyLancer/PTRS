@@ -20,7 +20,11 @@ const COMMANDS: CommandType[] = [
   'switch',
   'menu',
   'mcp',
+  'whoami',
 ]
+
+/** 无需权限检查的命令 */
+const PUBLIC_COMMANDS: Set<CommandType> = new Set(['whoami', 'help', 'menu'])
 
 /** 解析命令 */
 export function parseCommand(content: string): ParsedCommand {
@@ -44,6 +48,11 @@ export function parseCommand(content: string): ParsedCommand {
     type: cmd,
     args: args || undefined,
   }
+}
+
+/** 检查命令是否为公开命令（无需权限） */
+export function isPublicCommand(type: CommandType): boolean {
+  return PUBLIC_COMMANDS.has(type)
 }
 
 /** 获取帮助文本 */
@@ -74,6 +83,7 @@ export function getHelpText(): string {
                        /mcp reload     - 重新加载配置
 
 信息查看:
+  /whoami            - 查看当前用户 ID
   /status            - 查看当前会话状态
   /skills            - 列出可用技能/工具
   /help              - 显示此帮助`

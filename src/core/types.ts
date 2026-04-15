@@ -323,6 +323,7 @@ export type CommandType =
   | 'switch'
   | 'menu'
   | 'mcp'
+  | 'whoami'
 
 /** 命令解析结果 */
 export interface ParsedCommand {
