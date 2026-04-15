@@ -125,6 +125,19 @@ export class ClaudeAgent implements Agent {
             if (msg.subtype === 'init') {
               newSessionId = msg.session_id
               logger.debug('Session initialized', { sessionId: newSessionId, model: msg.model })
+            } else if (msg.subtype === 'api_retry') {
+              const r = msg as Record<string, unknown>
+              onEvent({
+                type: 'system',
+                content: 'api_retry',
+                retryInfo: {
+                  attempt: Number(r.attempt) || 0,
+                  maxRetries: Number(r.max_retries) || 10,
+                  retryDelayMs: Number(r.retry_delay_ms) || 0,
+                  errorStatus: Number(r.error_status) || 0,
+                  error: String(r.error || 'unknown'),
+                },
+              })
             }
             break
 

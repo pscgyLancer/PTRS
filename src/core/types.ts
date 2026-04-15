@@ -1,7 +1,7 @@
 // 核心类型定义
 
 /** Agent 事件类型 */
-export type AgentEventType = 'text' | 'thinking' | 'tool_use' | 'tool_result' | 'error' | 'done' | 'permission_request'
+export type AgentEventType = 'text' | 'thinking' | 'tool_use' | 'tool_result' | 'error' | 'done' | 'permission_request' | 'system'
 
 /** Agent 事件 */
 export interface AgentEvent {
@@ -23,6 +23,14 @@ export interface AgentEvent {
   inputTokens?: number
   /** Token 使用量（output），仅在 done 事件中返回 */
   outputTokens?: number
+  /** API 重试信息（仅 system 事件） */
+  retryInfo?: {
+    attempt: number
+    maxRetries: number
+    retryDelayMs: number
+    errorStatus: number
+    error: string
+  }
 }
 
 /** 权限模式 */

@@ -578,6 +578,14 @@ export class Engine {
       return
     }
 
+    // 检查是否有活跃的对话（命令不受限制，skill 和普通消息需要排队）
+    const chatKey = `${msg.platform}:${msg.chatId}`
+    if (this.activeChats.has(chatKey)) {
+      logger.warn('Chat already in progress', { chatId: msg.chatId })
+      await platform.send(msg.chatId, '⏳ 当前有对话正在进行，请等待完成或使用 /stop 停止')
+      return
+    }
+
     // 检查是否是 skill 或 MCP 快捷调用（以 / 开头但不是内置命令）
     if (msg.content.startsWith('/')) {
       const slashCmd = msg.content.slice(1).split(/\s+/)[0]?.replace(/@.*$/, '')
@@ -598,14 +606,6 @@ export class Engine {
         await this.handleSkill(msg, skill, msg.content.slice(slashCmd.length + 1).trim())
         return
       }
-    }
-
-    // 检查是否有活跃的对话需要停止
-    const chatKey = `${msg.platform}:${msg.chatId}`
-    if (this.activeChats.has(chatKey)) {
-      logger.warn('Chat already in progress', { chatId: msg.chatId })
-      await platform.send(msg.chatId, '⏳ 当前有对话正在进行，请等待完成或使用 /stop 停止')
-      return
     }
 
     // 处理普通对话
@@ -668,6 +668,14 @@ export class Engine {
     accumulatedText: string
   ): Promise<void> {
     const state = this.getChatState(chatId)
+
+    // 非 system 事件到达时，清除 API Retry 条目（重试已恢复）
+    if (event.type !== 'system') {
+      const retryIdx = state.visibleTools.findIndex(t => t.name === 'API Retry')
+      if (retryIdx >= 0) {
+        state.visibleTools.splice(retryIdx, 1)
+      }
+    }
 
     switch (event.type) {
       case 'text':
@@ -777,6 +785,30 @@ export class Engine {
       case 'permission_request':
         // 权限请求 - 直接处理（在 createPermissionHandler 中）
         logger.info('Permission request', { requestId: event.requestId, tool: event.toolName })
+        break
+
+      case 'system':
+        // 系统消息（如 API 重试）- 显示在工具区域
+        if (event.retryInfo) {
+          const { attempt, maxRetries, errorStatus, error, retryDelayMs } = event.retryInfo
+          const delaySec = (retryDelayMs / 1000).toFixed(1)
+          const description = `${error} (${errorStatus}) · 重试 ${attempt}/${maxRetries} · ${delaySec}s`
+
+          // 查找是否已有 API Retry 条目，有则更新，无则新增
+          const existingIdx = state.visibleTools.findIndex(t => t.name === 'API Retry')
+          if (existingIdx >= 0) {
+            state.visibleTools[existingIdx].description = description
+            state.visibleTools[existingIdx].status = 'pending'
+          } else {
+            state.visibleTools.push({
+              name: 'API Retry',
+              description,
+              status: 'pending',
+              addedAt: Date.now(),
+            })
+          }
+          await this.editOrSend(platform, chatId)
+        }
         break
 
       case 'error':
@@ -2860,21 +2892,22 @@ export class Engine {
           return
         }
 
-        // 发送文本
-        if (body.message) {
-          await platform.send(chatId, body.message)
-        }
-
-        // 发送图片
-        if (body.images) {
-          for (const img of body.images) {
+        // 发送图片（如有 message 则作为第一张图片的 caption）
+        if (body.images?.length) {
+          for (let i = 0; i < body.images.length; i++) {
+            const img = body.images[i]
             const buffer = Buffer.from(img.data, 'base64')
+            const caption = i === 0 ? body.message : undefined
             if (platform.sendImage) {
-              await platform.sendImage(chatId, buffer, undefined, img.fileName)
+              await platform.sendImage(chatId, buffer, caption, img.fileName)
             } else {
-              await platform.send(chatId, `[图片: ${img.fileName}]`)
+              const text = caption ? `[图片: ${img.fileName}] ${caption}` : `[图片: ${img.fileName}]`
+              await platform.send(chatId, text)
             }
           }
+        } else if (body.message) {
+          // 没有图片时才单独发送文本
+          await platform.send(chatId, body.message)
         }
 
         // 发送文件
