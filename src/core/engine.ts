@@ -1260,13 +1260,30 @@ export class Engine {
   }
 
   /** 构建工具汇总消息（纯文本格式，用于不支持 HTML 的平台） */
-  private buildToolSummaryContent(state: ChatMessageState): string {
+  private buildToolSummaryContent(
+    state: ChatMessageState,
+    options?: { wrapInCodeBlock?: boolean }
+  ): string {
     const tools = state.completedTools
     if (tools.length === 0) return ''
+    const wrapInCodeBlock = options?.wrapInCodeBlock === true
+    const maxInputLen = wrapInCodeBlock ? 1200 : 2000
+    const maxOutputLen = wrapInCodeBlock ? 1200 : 500
+    const maxTools = wrapInCodeBlock ? 8 : tools.length
+    const toolsToRender = tools.slice(0, maxTools)
+
+    const truncateWithHint = (text: string, maxLen: number): string => {
+      if (text.length <= maxLen) return text
+      const omitted = text.length - maxLen
+      return `${text.slice(0, maxLen)}\n... [已截断，省略 ${omitted} 字符]`
+    }
+
+    // 防止内容里本身包含 ``` 破坏代码块闭合
+    const sanitizeForCodeFence = (text: string): string => text.replace(/```/g, '``\u200b`')
 
     const sections: string[] = []
 
-    for (const tool of tools) {
+    for (const tool of toolsToRender) {
       const lines: string[] = []
       
       // 时间格式 [HH:MM:SS]
@@ -1277,28 +1294,44 @@ export class Engine {
       const desc = tool.description ? ` - ${tool.description}` : ''
       lines.push(`[${timeStr}] ${tool.name}${desc}`)
 
-      // 输入（代码块包裹）
+      // 输入
       if (tool.input) {
-        lines.push(`📥 Input:`)
-        lines.push('```')
-        lines.push(tool.input)
-        lines.push('```')
+        const truncatedInput = truncateWithHint(tool.input, maxInputLen)
+        if (wrapInCodeBlock) {
+          lines.push('Input:')
+          lines.push('```text')
+          lines.push(sanitizeForCodeFence(truncatedInput))
+          lines.push('```')
+        } else {
+          lines.push(`📥 Input:`)
+          lines.push('```')
+          lines.push(truncatedInput)
+          lines.push('```')
+        }
       }
 
-      // 结果（截断到500字符）
+      // 结果（按平台截断）
       if (tool.result) {
-        lines.push(`📤 Output:`)
-        const truncatedResult = tool.result.length > 500
-          ? tool.result.slice(0, 500) + '...'
-          : tool.result
-        lines.push(truncatedResult)
+        lines.push(wrapInCodeBlock ? 'Output:' : '📤 Output:')
+        const truncatedResult = truncateWithHint(tool.result, maxOutputLen)
+        if (wrapInCodeBlock) {
+          lines.push('```text')
+          lines.push(sanitizeForCodeFence(truncatedResult))
+          lines.push('```')
+        } else {
+          lines.push(truncatedResult)
+        }
       }
 
       sections.push(lines.join('\n'))
     }
 
-    // 用分隔线连接各组
-    return sections.join('\n---------------------------------------------------------------\n')
+    if (tools.length > toolsToRender.length) {
+      sections.push(`... [工具过多，已省略 ${tools.length - toolsToRender.length} 个工具项]`)
+    }
+
+    const content = sections.join('\n---------------------------------------------------------------\n')
+    return content
   }
 
   /** 发送最终汇总消息（编辑统一消息为最终版本，发送工具汇总） */
@@ -1354,7 +1387,9 @@ export class Engine {
     // 2. 如果有已完成的工具，发送工具汇总消息（纯文本格式，确保折叠功能正常）
     if (state.completedTools.length > 0) {
       const title = `使用工具汇总 (${state.completedTools.length}个)`
-      const toolSummary = this.buildToolSummaryContent(state)
+      const toolSummary = this.buildToolSummaryContent(state, {
+        wrapInCodeBlock: platform.name === 'feishu',
+      })
       if (platform.sendCollapsible) {
         // 使用纯文本格式，sendCollapsible 会自动 escapeHtml
         await platform.sendCollapsible(chatId, title, toolSummary, { parseMode: 'text' })
