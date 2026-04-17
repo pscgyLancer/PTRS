@@ -22,6 +22,7 @@
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.2.87",
     "@larksuiteoapi/node-sdk": "^1.60.0",
+    "@openai/codex-sdk": "^0.120.0",
     "grammy": "^1.41.1",
     "https-proxy-agent": "^8.0.0",
     "undici": "^7.24.6"

@@ -82,6 +82,8 @@ export class Engine {
   private startTime: Date
   private outboxDir: string
   private outboxWatcher?: FSWatcher
+  /** 当前激活的 agent 名称（支持运行时切换） */
+  private activeAgentName: string
   /** 正在处理的 outbox 文件（防止 fs.watch 重复触发） */
   private outboxProcessing = new Set<string>()
   /** outbox 当前关联的 chatId（最近一次对话的 chat） */
@@ -113,12 +115,33 @@ export class Engine {
   private allMcpServers: Record<string, McpServerConfig> = {}
   /** 被禁用的 MCP 服务器名称（持久化） */
   private disabledMcpServers = new Set<string>()
-  /** 内置模型列表 */
-  private static readonly BUILTIN_MODELS = [
+  /** Claude 默认模型列表（配置未指定时的回退） */
+  private static readonly DEFAULT_CLAUDE_MODELS = [
     { key: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
     { key: 'claude-opus-4-6', label: 'Opus 4.6' },
     { key: 'claude-haiku-4-5-20251001', label: 'Haiku 4.5' },
   ]
+  /** Codex 默认模型列表（配置未指定时的回退） */
+  private static readonly DEFAULT_CODEX_MODELS = [
+    { key: 'o4-mini', label: 'O4 Mini' },
+    { key: 'o3', label: 'O3' },
+    { key: 'gpt-4.1', label: 'GPT-4.1' },
+    { key: 'gpt-4.1-mini', label: 'GPT-4.1 Mini' },
+    { key: 'gpt-4.1-nano', label: 'GPT-4.1 Nano' },
+    { key: 'codex-mini-latest', label: 'Codex Mini' },
+  ]
+  /** 获取当前 agent 对应的模型列表（优先配置，回退默认） */
+  private getBuiltinModels(): Array<{ key: string; label: string }> {
+    const agentName = this.getDefaultAgent()?.name
+    if (agentName === 'codex') {
+      return this.appConfig.codex?.models?.length
+        ? this.appConfig.codex.models
+        : Engine.DEFAULT_CODEX_MODELS
+    }
+    return this.appConfig.claude?.models?.length
+      ? this.appConfig.claude.models
+      : Engine.DEFAULT_CLAUDE_MODELS
+  }
   
   constructor(config: EngineConfig) {
     this.sessions = new SessionManager()
@@ -126,7 +149,8 @@ export class Engine {
     this.platforms = config.platforms
     this.appConfig = config.appConfig
     this.currentMode = config.appConfig.agent.permissions?.defaultMode || 'acceptEdits'
-    this.currentModel = config.appConfig.agent.model || 'claude-sonnet-4-20250514'
+    this.currentModel = config.appConfig.agent.model || (config.appConfig.agentType === 'codex' ? 'o4-mini' : 'claude-sonnet-4-6')
+    this.activeAgentName = config.appConfig.agentType || 'claude'
     this.baseWorkDir = config.appConfig.projects[0]?.workDir || process.cwd()
     this.currentWorkDir = this.baseWorkDir
 
@@ -221,12 +245,14 @@ export class Engine {
     return parts.length > 0 ? parts[parts.length - 1] : 'default'
   }
 
-  /** 获取默认 Agent（取第一个注册的 Agent） */
+  /** 获取当前激活的 Agent */
   private getDefaultAgent(): Agent | undefined {
-    // 优先尝试获取名为 'claude' 的 agent（向后兼容）
-    const claudeAgent = this.agents.get('claude')
-    if (claudeAgent) return claudeAgent
-    // 否则返回第一个 agent
+    // 优先使用运行时选择的 agent
+    const active = this.agents.get(this.activeAgentName)
+    if (active) return active
+    // 回退：按名称尝试
+    const claude = this.agents.get('claude')
+    if (claude) return claude
     return this.agents.values().next().value
   }
 
@@ -277,6 +303,8 @@ export class Engine {
       platformNames,
       sessionCount,
       uptime,
+      agentName: this.getDefaultAgent()?.name || 'claude',
+      availableModels: this.getAllModels(),
     }
   }
 
@@ -371,7 +399,7 @@ export class Engine {
     ): Promise<PermissionResult> => {
       // 检查是否是受保护目录（即使在 bypassPermissions 模式下也需要授权）
       const filePath = (input?.file_path as string) || (input?.path as string) || ''
-      const isProtectedPath = filePath.includes('.claude/skills')
+      const isProtectedPath = filePath.includes('.claude/skills') || filePath.includes('.codex/skills')
 
       // 如果当前模式为 bypassPermissions 且不是受保护目录，自动通过
       if (this.currentMode === 'bypassPermissions' && !isProtectedPath) {
@@ -1798,6 +1826,41 @@ export class Engine {
         await platform.send(chatId, await this.getSkillsText(), { parseMode: 'Markdown' })
         break
 
+      case 'agent': {
+        const available = Array.from(this.agents.keys())
+        if (args && available.includes(args)) {
+          const oldAgent = this.activeAgentName
+          this.activeAgentName = args
+          // 切换 agent 时清除当前会话（agent 的 session 不互通）
+          this.sessions.clear(platform.name, chatId)
+          // 切换默认模型到新 agent 的内置模型
+          const newModels = this.getBuiltinModels()
+          if (newModels.length > 0) {
+            const chatKey = `${platform.name}:${chatId}`
+            this.chatModels.set(chatKey, newModels[0].key)
+            this.currentModel = newModels[0].key
+          }
+          // 刷新 skill 目录
+          this.skills.setDirs(this.getSkillDirs())
+          logger.info('Agent switched', { from: oldAgent, to: args })
+          await platform.send(chatId, `✅ Agent 已切换: ${oldAgent} → *${args}*\n会话已重置，模型: ${this.currentModel}`, { parseMode: 'Markdown' })
+        } else if (args) {
+          await platform.send(chatId, `❌ 未知 Agent: ${args}\n可用: ${available.join(', ')}`)
+        } else {
+          // 显示当前状态和按钮
+          let text = `🤖 *当前 Agent*: ${this.activeAgentName}\n\n*可用 Agent:*`
+          const keyboard: { text: string; callbackData: string }[][] = []
+          const row: { text: string; callbackData: string }[] = []
+          for (const name of available) {
+            const label = name === this.activeAgentName ? `✓ ${name}` : name
+            row.push({ text: label, callbackData: `/agent ${name}` })
+          }
+          keyboard.push(row)
+          await platform.send(chatId, text, { parseMode: 'Markdown', inlineKeyboard: keyboard })
+        }
+        break
+      }
+
       case 'chatlog': {
         // 查看运行日志
         const validLevels = ['debug', 'info', 'warn', 'error'] as const
@@ -1834,21 +1897,36 @@ export class Engine {
         break
 
       case 'mode':
-        if (args && ['default', 'acceptEdits', 'bypassPermissions', 'plan'].includes(args)) {
-          this.currentMode = args as PermissionMode
-          // 同步到 Agent
+        // Codex 原生模式也可以直接设置
+        if (args && ['default', 'acceptEdits', 'bypassPermissions', 'plan',
+          'suggest', 'auto-edit', 'full-auto', 'yolo'].includes(args)) {
+          // 将 codex 原生模式映射到 PermissionMode 存储
+          const modeMap: Record<string, PermissionMode> = {
+            'suggest': 'default', 'auto-edit': 'acceptEdits',
+            'full-auto': 'bypassPermissions', 'yolo': 'bypassPermissions',
+          }
+          this.currentMode = (modeMap[args] || args) as PermissionMode
+          // 同步到 Agent（agent 内部会做适配）
           for (const [, agent] of this.agents) {
             if (agent.setPermissionMode) agent.setPermissionMode(args as PermissionMode)
           }
           logger.info('Mode changed', { mode: args })
           await platform.send(chatId, `✅ 权限模式已设置为: ${args}`)
         } else {
-          const modes: { key: PermissionMode; label: string; desc: string }[] = [
-            { key: 'default', label: '🔒 默认', desc: '需要确认敏感操作' },
-            { key: 'acceptEdits', label: '✏️ 接受编辑', desc: '自动接受文件编辑' },
-            { key: 'bypassPermissions', label: '⚡ 绕过权限', desc: '自动执行所有操作' },
-            { key: 'plan', label: '📋 计划模式', desc: '先制定计划再执行' },
-          ]
+          const isCodex = this.getDefaultAgent()?.name === 'codex'
+          const modes: { key: PermissionMode | string; label: string; desc: string }[] = isCodex
+            ? [
+                { key: 'suggest', label: '🔒 建议', desc: '每次操作需确认' },
+                { key: 'auto-edit', label: '✏️ 自动编辑', desc: '自动允许文件编辑' },
+                { key: 'full-auto', label: '⚡ 全自动', desc: '沙箱保护下自动执行' },
+                { key: 'yolo', label: '💀 YOLO', desc: '跳过所有审批和沙箱' },
+              ]
+            : [
+                { key: 'default', label: '🔒 默认', desc: '需要确认敏感操作' },
+                { key: 'acceptEdits', label: '✏️ 接受编辑', desc: '自动接受文件编辑' },
+                { key: 'bypassPermissions', label: '⚡ 绕过权限', desc: '自动执行所有操作' },
+                { key: 'plan', label: '📋 计划模式', desc: '先制定计划再执行' },
+              ]
 
           let modeText = `📊 *当前权限模式*\n▶️ ${this.currentMode}\n\n*可用模式:*`
 
@@ -1886,7 +1964,7 @@ export class Engine {
           // 设置 per-chat 模型
           this.chatModels.set(chatKey, args)
           // 如果是新模型（不在内置列表和已保存列表中），保存为自定义模型
-          const builtinKeys = new Set(Engine.BUILTIN_MODELS.map(m => m.key))
+          const builtinKeys = new Set(this.getBuiltinModels().map(m => m.key))
           if (!builtinKeys.has(args) && !this.savedModels.includes(args)) {
             this.savedModels.push(args)
           }
@@ -1993,9 +2071,20 @@ export class Engine {
         await this.handleMcpCommand(platform, chatId, args)
         break
 
-      case 'whoami':
-        await platform.send(chatId, `用户 ID: \`${msg.userId}\`\n平台: ${msg.platform}`, { parseMode: 'Markdown' })
+      case 'whoami': {
+        let text = `用户 ID: \`${msg.userId}\`\n平台: ${msg.platform}`
+        // 追加 Agent 账户信息
+        const agent = this.getDefaultAgent()
+        text += `\nAgent: ${agent?.name || 'unknown'}`
+        // Codex 账户信息
+        const codexAuth = (this.appConfig as AppConfig & { _codexAuth?: { accountId?: string; email?: string } })._codexAuth
+        if (agent?.name === 'codex' && codexAuth) {
+          if (codexAuth.email) text += `\nCodex 账户: ${codexAuth.email}`
+          if (codexAuth.accountId) text += `\n账户 ID: \`${codexAuth.accountId}\``
+        }
+        await platform.send(chatId, text, { parseMode: 'Markdown' })
         break
+      }
     }
   }
 
@@ -2038,7 +2127,7 @@ export class Engine {
             this.chatModels.delete(cardChatKey)
           } else {
             this.chatModels.set(cardChatKey, args)
-            const builtinKeys = new Set(Engine.BUILTIN_MODELS.map(m => m.key))
+            const builtinKeys = new Set(this.getBuiltinModels().map(m => m.key))
             if (!builtinKeys.has(args) && !this.savedModels.includes(args)) {
               this.savedModels.push(args)
             }
@@ -2267,24 +2356,21 @@ export class Engine {
     }
   }
 
-  /** 从 Claude Code 设置文件加载 MCP 服务器配置 */
+  /** 从设置文件加载 MCP 服务器配置（兼容 Claude Code 和 Codex） */
   private loadMcpServersFromSettings(): Record<string, McpServerConfig> {
     const servers: Record<string, McpServerConfig> = {}
     const home = homedir()
 
-    // 需要搜索的设置文件路径（按优先级）
-    const settingsPaths = [
-      // ~/.claude.json（Claude Code 主配置，顶层 mcpServers）
+    // JSON 格式设置文件（Claude Code）
+    const jsonPaths = [
       { path: join(home, '.claude.json'), key: 'mcpServers' },
-      // Claude Code settings 文件
       { path: join(home, '.claude', 'settings.json'), key: 'mcpServers' },
       { path: join(home, '.claude', 'settings.local.json'), key: 'mcpServers' },
-      // 项目级设置
       { path: join(this.currentWorkDir, '.claude', 'settings.json'), key: 'mcpServers' },
       { path: join(this.currentWorkDir, '.claude', 'settings.local.json'), key: 'mcpServers' },
     ]
 
-    for (const { path: settingsPath, key } of settingsPaths) {
+    for (const { path: settingsPath, key } of jsonPaths) {
       if (!existsSync(settingsPath)) continue
       try {
         const content = readFileSync(settingsPath, 'utf-8')
@@ -2292,7 +2378,6 @@ export class Engine {
         const mcpServers = settings[key] as Record<string, McpServerConfig> | undefined
         if (mcpServers && typeof mcpServers === 'object') {
           for (const [name, config] of Object.entries(mcpServers)) {
-            // 跳过空对象
             if (!config || typeof config !== 'object' || Object.keys(config).length === 0) continue
             servers[name] = config
           }
@@ -2306,6 +2391,59 @@ export class Engine {
       }
     }
 
+    // TOML 格式 Codex 配置中的 MCP 服务器
+    const codexHome = process.env.CODEX_HOME || join(home, '.codex')
+    const codexConfigPath = join(codexHome, 'config.toml')
+    if (existsSync(codexConfigPath)) {
+      try {
+        const content = readFileSync(codexConfigPath, 'utf-8')
+        // 简单解析 [mcp_servers.xxx] 段落
+        const mcpEntries = this.parseCodexMcpServers(content)
+        for (const [name, config] of Object.entries(mcpEntries)) {
+          servers[name] = config
+        }
+        if (Object.keys(mcpEntries).length > 0) {
+          logger.debug('Loaded MCP servers from Codex config', {
+            path: codexConfigPath,
+            count: Object.keys(mcpEntries).length,
+          })
+        }
+      } catch (error) {
+        logger.error('Failed to load Codex MCP config', { path: codexConfigPath, error: String(error) })
+      }
+    }
+
+    return servers
+  }
+
+  /** 从 Codex config.toml 解析 MCP 服务器配置 */
+  private parseCodexMcpServers(toml: string): Record<string, McpServerConfig> {
+    const servers: Record<string, McpServerConfig> = {}
+    // 匹配 [mcp_servers.name] 段落
+    const sectionRegex = /^\[mcp_servers\.(\w+)\]\s*$/gm
+    let match: RegExpExecArray | null
+
+    const sections: Array<{ name: string; start: number }> = []
+    while ((match = sectionRegex.exec(toml)) !== null) {
+      sections.push({ name: match[1], start: match.index + match[0].length })
+    }
+
+    for (let i = 0; i < sections.length; i++) {
+      const section = sections[i]
+      const end = i + 1 < sections.length ? sections[i + 1].start : toml.length
+      const block = toml.substring(section.start, end)
+
+      // 提取 command 和 args
+      const commandMatch = block.match(/^command\s*=\s*"([^"]+)"/m)
+      const argsMatch = block.match(/^args\s*=\s*\[([^\]]*)\]/m)
+
+      if (commandMatch) {
+        const args = argsMatch
+          ? argsMatch[1].split(',').map(a => a.trim().replace(/^"|"$/g, '')).filter(Boolean)
+          : []
+        servers[section.name] = { command: commandMatch[1], args }
+      }
+    }
     return servers
   }
 
@@ -2873,12 +3011,12 @@ export class Engine {
 
   /** 获取全部可选模型列表（内置 + 自定义，去重） */
   private getAllModels(): Array<{ key: string; label: string }> {
-    const builtinKeys = new Set(Engine.BUILTIN_MODELS.map(m => m.key))
-    const models = [...Engine.BUILTIN_MODELS]
+    const builtinKeys = new Set(this.getBuiltinModels().map(m => m.key))
+    const models = [...this.getBuiltinModels()]
     for (const m of this.savedModels) {
       if (!builtinKeys.has(m)) {
-        // 自定义模型：从 key 生成简短 label
-        const label = m.replace(/^claude-/, '').replace(/-\d{8}$/, '')
+        // 自定义模型：从 key 生成简短 label（兼容 claude- 和其他前缀）
+        const label = m.replace(/^claude-/, '').replace(/^gpt-/, 'GPT-').replace(/-\d{8}$/, '')
         models.push({ key: m, label })
       }
     }

@@ -218,9 +218,37 @@ export interface ProjectConfig {
   workDir: string
 }
 
+/** 模型选项 */
+export interface ModelOption {
+  key: string
+  label: string
+}
+
+/** Claude 专属配置 */
+export interface ClaudeConfig {
+  /** Claude 可选模型列表 */
+  models?: ModelOption[]
+}
+
+/** Codex Agent 配置 */
+export interface CodexConfig {
+  model?: string
+  /** codex 模式: suggest | auto-edit | full-auto | yolo */
+  mode?: string
+  reasoningEffort?: string
+  /** Codex 可选模型列表 */
+  models?: ModelOption[]
+}
+
 /** 应用配置 */
 export interface AppConfig {
+  /** Agent 类型: claude | codex，默认 claude */
+  agentType?: 'claude' | 'codex'
   agent: AgentConfig
+  /** Claude 专属配置 */
+  claude?: ClaudeConfig
+  /** Codex 专属配置 */
+  codex?: CodexConfig
   platforms: {
     telegram?: TelegramConfig
     feishu?: FeishuConfig
@@ -262,6 +290,8 @@ export interface StatusCardData {
   platformNames: string[]
   sessionCount: number
   uptime: number // 运行时间（秒）
+  agentName: string
+  availableModels: Array<{ key: string; label: string }>
 }
 
 /** 会话列表卡片数据 */
@@ -325,6 +355,7 @@ export type CommandType =
   | 'mcp'
   | 'whoami'
   | 'chatlog'
+  | 'agent'
 
 /** 命令解析结果 */
 export interface ParsedCommand {

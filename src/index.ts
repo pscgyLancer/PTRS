@@ -3,10 +3,11 @@
 import { loadConfig, ConfigValidationError } from './config/index.js'
 import { Engine } from './core/engine.js'
 import { ClaudeAgent } from './agents/claude.js'
+import { CodexAgent } from './agents/codex.js'
 import { TelegramPlatform } from './platforms/telegram.js'
 import { FeishuPlatform } from './platforms/feishu.js'
 import { logger, initLogger } from './utils/logger.js'
-import type { Platform } from './core/types.js'
+import type { Agent, Platform } from './core/types.js'
 
 export default async function main() {
   // 初始化日志（支持环境变量 CC_LOG_FILE, CC_LOG_LEVEL）
@@ -19,16 +20,31 @@ export default async function main() {
   // 加载配置（会自动读取 ~/.claude/settings.json）
   const config = await loadConfig()
 
-  // 创建 Agent
-  const agents = new Map()
+  // 创建 Agent（同时注册 claude 和 codex，通过 /agent 命令运行时切换）
+  const agents = new Map<string, Agent>()
+  const agentType = config.agentType || 'claude'
+  const workDir = config.projects[0]?.workDir || process.cwd()
+
+  // 始终注册 Claude Agent
   const claudeAgent = new ClaudeAgent({
     model: config.agent.model,
     permissions: config.agent.permissions,
     systemPrompt: config.agent.systemPrompt,
     settingSources: config.agent.settingSources,
-    cwd: config.projects[0]?.workDir || process.cwd(),
+    cwd: workDir,
   })
   agents.set('claude', claudeAgent)
+
+  // 始终注册 Codex Agent
+  const codexAgent = new CodexAgent({
+    model: config.codex?.model || (agentType === 'codex' ? config.agent.model : undefined),
+    mode: (config.codex?.mode || 'full-auto') as any,
+    reasoningEffort: config.codex?.reasoningEffort,
+    cwd: workDir,
+  })
+  agents.set('codex', codexAgent)
+
+  logger.info('Agents registered', { primary: agentType, all: Array.from(agents.keys()) })
 
   // 创建平台
   const platforms = new Map<string, Platform>()
@@ -56,7 +72,7 @@ export default async function main() {
   const engine = new Engine({ appConfig: config, agents, platforms })
   const outboxDir = engine.getOutboxDir().replace(/\\/g, '/')
 
-  // 注入 outbox 发送指令到 Agent 系统提示
+  // 注入 outbox 发送指令到 Claude Agent 系统提示
   claudeAgent.appendSystemPrompt(
     `## 发送图片/文件给用户\n` +
     `当你需要向用户发送图片或文件时（例如生成的截图、导出的报告等），**必须使用 ptrs CLI 命令**：\n` +

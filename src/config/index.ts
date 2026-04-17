@@ -115,6 +115,202 @@ function applyClaudeCodeEnv(env?: Record<string, string>): void {
   logger.info('Applied Claude Code environment variables', { count: applied })
 }
 
+/** Codex 认证信息 */
+export interface CodexAuthInfo {
+  accessToken?: string
+  accountId?: string
+  email?: string
+  openaiApiKey?: string
+}
+
+/** 获取 Codex 主目录 */
+function getCodexHome(): string {
+  return process.env.CODEX_HOME || resolve(homedir(), '.codex')
+}
+
+/** 加载 Codex 认证信息 (~/.codex/auth.json) */
+export async function loadCodexAuth(): Promise<CodexAuthInfo | null> {
+  const authPath = resolve(getCodexHome(), 'auth.json')
+  try {
+    await access(authPath)
+  } catch {
+    logger.debug('Codex auth.json not found', { path: authPath })
+    return null
+  }
+
+  try {
+    const content = await readFile(authPath, 'utf-8')
+    const data = JSON.parse(content) as {
+      OPENAI_API_KEY?: string
+      tokens?: { access_token?: string; account_id?: string; id_token?: string }
+    }
+
+    const info: CodexAuthInfo = {
+      openaiApiKey: data.OPENAI_API_KEY,
+      accessToken: data.tokens?.access_token,
+      accountId: data.tokens?.account_id,
+    }
+
+    // 尝试从 id_token (JWT) 解析 email
+    if (data.tokens?.id_token) {
+      try {
+        const parts = data.tokens.id_token.split('.')
+        if (parts.length === 3) {
+          const payload = JSON.parse(Buffer.from(parts[1], 'base64').toString('utf-8'))
+          info.email = payload.email || payload['https://api.openai.com/profile']?.email
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    logger.info('Loaded Codex auth', { path: authPath, hasApiKey: !!info.openaiApiKey, hasToken: !!info.accessToken })
+    return info
+  } catch (error) {
+    logger.error('Failed to parse Codex auth.json', { error: String(error) })
+    return null
+  }
+}
+
+/** 简单 TOML 解析：提取顶层键值对和 [section] 段 */
+function parseSimpleToml(content: string): Record<string, unknown> {
+  const result: Record<string, unknown> = {}
+  let currentSection: Record<string, unknown> = result
+  let currentSectionPath: string[] = []
+
+  const lines = content.split('\n')
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim()
+    if (!line || line.startsWith('#')) continue
+
+    // [section] 或 [section.sub]
+    const sectionMatch = line.match(/^\[([^\]]+)\]$/)
+    if (sectionMatch) {
+      const path = sectionMatch[1].split('.').map(p => p.trim())
+      currentSectionPath = path
+      let ptr = result
+      for (const key of path) {
+        if (!ptr[key] || typeof ptr[key] !== 'object') {
+          ptr[key] = {}
+        }
+        ptr = ptr[key] as Record<string, unknown>
+      }
+      currentSection = ptr
+      continue
+    }
+
+    // key = value
+    const kvMatch = line.match(/^([\w_-]+)\s*=\s*(.+)$/)
+    if (kvMatch) {
+      const key = kvMatch[1]
+      let rawValue = kvMatch[2].trim()
+
+      // 处理多行数组 (起始 [ 但未闭合)
+      if (rawValue.startsWith('[') && !rawValue.endsWith(']')) {
+        while (++i < lines.length) {
+          rawValue += ' ' + lines[i].trim()
+          if (lines[i].trim().endsWith(']')) break
+        }
+      }
+
+      currentSection[key] = parseTomlValue(rawValue)
+    }
+  }
+
+  return result
+}
+
+/** 解析 TOML 值 */
+function parseTomlValue(raw: string): unknown {
+  raw = raw.trim()
+  // 移除行尾注释
+  const commentIdx = findTomlCommentIndex(raw)
+  if (commentIdx >= 0) raw = raw.substring(0, commentIdx).trim()
+
+  // 字符串
+  if ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))) {
+    return raw.slice(1, -1)
+  }
+  // 布尔
+  if (raw === 'true') return true
+  if (raw === 'false') return false
+  // 数字
+  if (/^-?\d+(\.\d+)?$/.test(raw)) return Number(raw)
+  // 数组
+  if (raw.startsWith('[') && raw.endsWith(']')) {
+    const inner = raw.slice(1, -1).trim()
+    if (!inner) return []
+    return inner.split(',').map(s => parseTomlValue(s.trim())).filter(v => v !== '')
+  }
+  return raw
+}
+
+/** 找到 TOML 值之后的 # 注释位置（跳过字符串内的 #） */
+function findTomlCommentIndex(s: string): number {
+  let inString = false
+  let quote = ''
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    if (inString) {
+      if (ch === quote && s[i - 1] !== '\\') inString = false
+    } else {
+      if (ch === '"' || ch === "'") { inString = true; quote = ch }
+      else if (ch === '#') return i
+    }
+  }
+  return -1
+}
+
+/** 从 ~/.codex/config.toml 提取 ptrs 配置 */
+async function loadCodexConfigToml(): Promise<Partial<AppConfig> | null> {
+  const configPath = resolve(getCodexHome(), 'config.toml')
+  try {
+    await access(configPath)
+  } catch {
+    logger.debug('Codex config.toml not found', { path: configPath })
+    return null
+  }
+
+  try {
+    const content = await readFile(configPath, 'utf-8')
+    const toml = parseSimpleToml(content)
+    logger.info('Loaded Codex config.toml', { path: configPath })
+
+    const result: Partial<AppConfig> = { agent: {}, codex: {} }
+
+    // 顶层: model
+    if (typeof toml.model === 'string') {
+      result.agent!.model = toml.model
+      result.codex!.model = toml.model
+    }
+
+    // 顶层: model_reasoning_effort
+    if (typeof toml.model_reasoning_effort === 'string') {
+      result.codex!.reasoningEffort = toml.model_reasoning_effort
+    }
+
+    // 顶层: approval_policy + sandbox → mode
+    const approval = toml.approval_policy as string | undefined
+    const sandbox = toml.sandbox_mode as string | undefined || toml.sandbox as string | undefined
+    if (approval === 'never') {
+      if (sandbox === 'danger-full-access') {
+        result.codex!.mode = 'yolo'
+      } else if (sandbox === 'workspace-write') {
+        result.codex!.mode = 'full-auto'
+      } else {
+        result.codex!.mode = 'full-auto'
+      }
+    } else if (approval === 'on-request' || approval === 'untrusted' || approval === 'on-failure') {
+      result.codex!.mode = 'suggest'
+    }
+
+    return result
+  } catch (error) {
+    logger.error('Failed to parse Codex config.toml', { error: String(error) })
+    return null
+  }
+}
+
 /** 从 Claude Code 设置提取配置 */
 function extractClaudeCodeConfig(settings: ClaudeCodeSettings): Partial<AppConfig> {
   const config: Partial<AppConfig> = {}
@@ -405,22 +601,51 @@ export async function loadConfig(configPath?: string): Promise<AppConfig> {
   }
 
   // 3. 合并配置：项目配置 > Claude Code 设置 > 默认配置
-  const claudeConfig = claudeSettings ? extractClaudeCodeConfig(claudeSettings) : {}
+  // Codex 模式下跳过 Claude Code 设置合并（避免冲突），改为加载 Codex 配置
+  const isCodex = projectConfig.agentType === 'codex'
+  const claudeConfig = (!isCodex && claudeSettings) ? extractClaudeCodeConfig(claudeSettings) : {}
+
+  // Codex 模式下加载 ~/.codex/config.toml 和 auth.json
+  let codexTomlConfig: Partial<AppConfig> | null = null
+  let codexAuth: CodexAuthInfo | null = null
+  if (isCodex) {
+    codexTomlConfig = await loadCodexConfigToml()
+    codexAuth = await loadCodexAuth()
+    // 应用 OPENAI_API_KEY 到环境（若 auth.json 有且环境无）
+    if (codexAuth?.openaiApiKey && !process.env.OPENAI_API_KEY) {
+      process.env.OPENAI_API_KEY = codexAuth.openaiApiKey
+      logger.info('Applied OPENAI_API_KEY from codex auth.json')
+    }
+  }
 
   // 4. 应用日志级别配置
   const logLevel = projectConfig.logLevel || 'info'
   logger.setLevel(logLevel)
   logger.info('Log level set', { level: logLevel })
 
+  // 合并 agent：默认 < claude(非codex) < codexToml < projectConfig
+  // 合并 codex：codexToml < projectConfig
   const finalConfig: AppConfig = {
+    agentType: projectConfig.agentType || defaultConfig.agentType,
     agent: {
       ...defaultConfig.agent,
       ...claudeConfig.agent,
+      ...codexTomlConfig?.agent,
       ...projectConfig.agent,
+    },
+    claude: projectConfig.claude,
+    codex: {
+      ...codexTomlConfig?.codex,
+      ...projectConfig.codex,
     },
     platforms: projectConfig.platforms || defaultConfig.platforms,
     projects: projectConfig.projects || defaultConfig.projects,
     logLevel,
+  }
+
+  // 存储 Codex 认证到全局（供 agent 和 /whoami 使用）
+  if (codexAuth) {
+    ;(finalConfig as AppConfig & { _codexAuth?: CodexAuthInfo })._codexAuth = codexAuth
   }
 
   // 5. 验证配置

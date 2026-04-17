@@ -773,7 +773,7 @@ function buildSkillsCard(
   if (data.projectSkills.length === 0 && data.globalSkills.length === 0) {
     elements.push({
       tag: 'markdown',
-      content: '暂无 Skills\n\n> 💡 在 `.claude/skills/` 目录下创建 `SKILL.md` 文件添加自定义 skills',
+      content: '暂无 Skills\n\n> 💡 在 skills 目录下创建 `SKILL.md` 文件添加自定义 skills',
     })
   }
 
@@ -1176,18 +1176,16 @@ export class FeishuPlatform implements Platform {
 
         // 导航到模型选择
         if (navCommand === '/model') {
-          const currentModel = this.cardDataProvider?.getStatusCardData(chatId)?.model || ''
+          const statusData = this.cardDataProvider?.getStatusCardData(chatId)
+          const currentModel = statusData?.model || ''
+          const models = statusData?.availableModels || []
           return {
             card: {
               type: 'raw',
               data: buildSelectCard(
                 '🤖 模型选择',
                 currentModel,
-                [
-                  { key: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
-                  { key: 'claude-opus-4-6', label: 'Opus 4.6' },
-                  { key: 'claude-haiku-4-5-20251001', label: 'Haiku 4.5' },
-                ],
+                models,
                 '/model',
                 sessionKey
               ),
@@ -1450,6 +1448,7 @@ export class FeishuPlatform implements Platform {
         }
 
         if (cmd === '/model') {
+          const models = this.cardDataProvider?.getStatusCardData(chatId)?.availableModels || []
           return {
             toast: { type: 'success', content: `✅ 模型已设置为 ${args}` },
             card: {
@@ -1457,11 +1456,7 @@ export class FeishuPlatform implements Platform {
               data: buildSelectCard(
                 '🤖 模型选择',
                 args,
-                [
-                  { key: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
-                  { key: 'claude-opus-4-6', label: 'Opus 4.6' },
-                  { key: 'claude-haiku-4-5-20251001', label: 'Haiku 4.5' },
-                ],
+                models,
                 '/model',
                 sessionKey
               ),
@@ -1868,14 +1863,10 @@ export class FeishuPlatform implements Platform {
       }
       case 'model': {
         if (args) return false
-        const currentModel = this.cardDataProvider.getStatusCardData(chatId).model
+        const modelStatusData = this.cardDataProvider.getStatusCardData(chatId)
         card = buildSelectCard(
-          '🤖 模型选择', currentModel,
-          [
-            { key: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
-            { key: 'claude-opus-4-6', label: 'Opus 4.6' },
-            { key: 'claude-haiku-4-5-20251001', label: 'Haiku 4.5' },
-          ],
+          '🤖 模型选择', modelStatusData.model,
+          modelStatusData.availableModels || [],
           '/model', sessionKey,
         )
         break
