@@ -1740,9 +1740,10 @@ export class Engine {
         const statusLines = [
           '✅ 新会话已创建',
           '',
+          `🤖 Agent: ${this.activeAgentName}`,
           `📁 目录: ${this.getEffectiveWorkDir(chatKey)}`,
           `🔧 模式: ${this.currentMode}`,
-          `🤖 模型: ${this.getEffectiveModel(chatKey)}`,
+          `🧠 模型: ${this.getEffectiveModel(chatKey)}`,
         ]
         const statusMessage = statusLines.join('\n')
 
@@ -2043,7 +2044,8 @@ export class Engine {
         const projectName = effectiveWorkDir.replace(/\\/g, '/').split('/').filter(Boolean).pop() || effectiveWorkDir
 
         let statusText = '📊 *当前状态*\n\n'
-        statusText += `🤖 模型: ${this.getEffectiveModel(chatKey)}${this.chatModels.has(chatKey) ? ' (独立)' : ' (全局)'}\n`
+        statusText += `🤖 Agent: ${this.activeAgentName}\n`
+        statusText += `🧠 模型: ${this.getEffectiveModel(chatKey)}${this.chatModels.has(chatKey) ? ' (独立)' : ' (全局)'}\n`
         statusText += `🔒 模式: ${this.currentMode}\n`
         statusText += `📁 目录: ${effectiveWorkDir}${this.chatWorkDirs.has(chatKey) ? ' (独立)' : ' (全局)'}\n`
         statusText += `💬 对话中: ${isActive ? '是' : '否'}\n`
