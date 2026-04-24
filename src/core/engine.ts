@@ -2501,54 +2501,40 @@ export class Engine {
   /** 获取可用技能列表 */
   private async getSkillsText(): Promise<string> {
     const skills = await this.skills.listAll()
-
-    // 按来源目录分组 - 使用与 getSkillDirs 相同的逻辑获取目录路径
     const skillDirs = this.getSkillDirs()
-    const projectDir = skillDirs[0] || ''
-    const globalDir = skillDirs[1] || ''
 
-    // 使用路径比较过滤（统一小写比较，兼容 Windows）
-    const normalizePath = (p: string) => p.toLowerCase().replace(/\\/g, '/')
-    const projectSkills = projectDir ? skills.filter(s => normalizePath(s.source).startsWith(normalizePath(projectDir))) : []
-    const globalSkills = globalDir ? skills.filter(s => normalizePath(s.source).startsWith(normalizePath(globalDir))) : []
+    // 转义 Telegram Markdown 特殊字符
+    const md = (s: string) => s.replace(/([_*\[\]()~`>#+\-=|{}.!])/g, '\\$1')
 
     let text = `🔧 *可用 Skills*\n`
 
     if (skills.length === 0) {
       text += `\n❌ 未发现任何 Skill\n` +
         `💡 请在 Agent 配置的 skills 目录下创建 SKILL.md 文件添加自定义 skills`
-    } else {
-      text += `\n⚡ *共 ${skills.length} 个 Skills*`
-
-      if (projectSkills.length > 0) {
-        text += `\n\n📁 *项目级* \`${this.shortenPath(projectDir)}\`:\n`
-        for (const s of projectSkills) {
-          text += `  • \`/${s.name}\` — ${s.description}\n`
-        }
-      }
-
-      if (globalSkills.length > 0) {
-        text += `\n🌐 *全局* \`${this.shortenPath(globalDir)}\`:\n`
-        for (const s of globalSkills) {
-          text += `  • \`/${s.name}\` — ${s.description}\n`
-        }
-      }
-
-      // 未分类的 skills（来自其他目录）
-      const otherSkills = skills.filter(s =>
-        !normalizePath(s.source).startsWith(normalizePath(projectDir)) &&
-        !normalizePath(s.source).startsWith(normalizePath(globalDir))
-      )
-      if (otherSkills.length > 0) {
-        text += `\n📂 *其他*:\n`
-        for (const s of otherSkills) {
-          text += `  • \`/${s.name}\` — ${s.description} (${this.shortenPath(s.source)})\n`
-        }
-      }
-
-      text += `\n💡 使用 \`/<skill-name>\` 调用 skill`
+      return text
     }
 
+    text += `\n⚡ *共 ${skills.length} 个 Skills*`
+
+    // 按 source 目录分组展示
+    const normalizePath = (p: string) => p.toLowerCase().replace(/\\/g, '/')
+    const bySource = new Map<string, typeof skills>()
+    for (const s of skills) {
+      const dir = normalizePath(s.source)
+      if (!bySource.has(dir)) bySource.set(dir, [])
+      bySource.get(dir)!.push(s)
+    }
+
+    for (const [dir, group] of bySource) {
+      const isProject = skillDirs.some(sd => normalizePath(sd) === dir)
+      const label = isProject ? `📁 *项目级* \`${md(this.shortenPath(group[0].source))}\`` : `📂 \`${md(this.shortenPath(group[0].source))}\``
+      text += `\n\n${label}:\n`
+      for (const s of group) {
+        text += `  • \`/${md(s.name)}\` — ${md(s.description)}\n`
+      }
+    }
+
+    text += `\n💡 使用 \`/<skill\-name>\` 调用 skill`
     return text
   }
 
