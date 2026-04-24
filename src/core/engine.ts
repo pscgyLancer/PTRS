@@ -22,7 +22,7 @@ const REPLY_QUICK_ACTIONS = [
   [
     { label: '🔍 Codex审查', data: '/codex 审查这一次修改' },
     { label: '🧠 反思进化', data: '/learn' },
-    { label: '📦 提交推送', data: '/git-push' },
+    { label: '📦 提交推送', data: '/git_push' },
   ],
   [
     { label: '💾 保存记忆', data: '/remember' },
@@ -211,16 +211,21 @@ export class Engine {
     })
   }
 
-  /** 获取 skill 目录（从所有 agent 合并） */
+  /** 获取 skill 目录（从所有 agent 和所有项目目录合并） */
   private getSkillDirs(): string[] {
-    // 从所有 agent 获取 skill 目录并合并
     const agentDirs: string[] = []
-    for (const [, agent] of this.agents) {
-      if (agent.getSkillDirs) {
-        agentDirs.push(...agent.getSkillDirs(this.currentWorkDir))
+    // 收集所有配置项目的 workDir
+    const workDirs = [...new Set([
+      this.currentWorkDir,
+      ...this.appConfig.projects.map(p => p.workDir).filter(Boolean),
+    ])]
+    for (const wd of workDirs) {
+      for (const [, agent] of this.agents) {
+        if (agent.getSkillDirs) {
+          agentDirs.push(...agent.getSkillDirs(wd))
+        }
       }
     }
-    // 去重后返回
     return [...new Set(agentDirs)]
   }
 
@@ -2121,6 +2126,15 @@ export class Engine {
         }
         await platform.send(chatId, text, { parseMode: 'Markdown' })
         break
+      }
+
+      case 'git_push': {
+        const effectiveWorkDir = this.getEffectiveWorkDir(chatKey)
+        const prompt = args
+          ? `请帮我提交并推送当前变更。提交信息：${args}\n\n工作目录：${effectiveWorkDir}`
+          : `请帮我检查当前工作目录 ${effectiveWorkDir} 的 git 变更，生成合适的提交信息，然后提交并推送。`
+        await this.processChat({ ...msg, content: prompt })
+        return
       }
     }
   }

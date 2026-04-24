@@ -356,6 +356,7 @@ export type CommandType =
   | 'whoami'
   | 'chatlog'
   | 'agent'
+  | 'git_push'
 
 /** 命令解析结果 */
 export interface ParsedCommand {

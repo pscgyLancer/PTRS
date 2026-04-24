@@ -23,6 +23,7 @@ const COMMANDS: CommandType[] = [
   'whoami',
   'chatlog',
   'agent',
+  'git_push',
 ]
 
 /** 无需权限检查的命令 */
@@ -38,7 +39,7 @@ export function parseCommand(content: string): ParsedCommand {
 
   const parts = trimmed.slice(1).split(/\s+/)
   // 去掉 Telegram 群聊中 /command@botname 的 @botname 后缀
-  const cmd = parts[0]?.replace(/@.*$/, '').toLowerCase() as CommandType
+  const cmd = parts[0]?.replace(/@.*$/, '').toLowerCase().replace(/-/g, '_') as CommandType
   const args = parts.slice(1).join(' ')
 
   if (!COMMANDS.includes(cmd)) {
@@ -74,6 +75,9 @@ export function getHelpText(): string {
   /model [model]     - 设置模型
   /dir [arg]         - 切换工作目录
   /mcp [on|off] [name] - 管理 MCP 服务器
+
+Git 操作:
+  /git_push [msg]    - 提交并推送当前变更（可选提交信息）
 
 信息查看:
   /whoami            - 查看当前用户 ID 和 Agent 信息
