@@ -430,6 +430,7 @@ export type CommandType =
   | 'chatlog'
   | 'agent'
   | 'restart'
+  | 'reload'
   | 'loop'
 
 /** 命令解析结果 */

@@ -24,6 +24,7 @@ const COMMANDS: CommandType[] = [
   'chatlog',
   'agent',
   'restart',
+  'reload',
   'loop',
 ]
 
@@ -83,6 +84,7 @@ export function getHelpText(): string {
   /skills            - 列出可用技能/工具
   /chatlog [level]   - 查看运行日志
   /loop <interval> <cmd> - 循环执行命令 (例: /loop 5m /git-push，默认 10m)
-  /restart           - 重新加载配置（model / mode / UI / 日志 / MCP）
+  /restart           - 重新编译并重启进程（npm run build && start）
+  /reload            - 重新加载配置（model / mode / UI / 日志 / MCP）
   /help              - 显示此帮助`
 }

@@ -101,13 +101,10 @@ async function handleSend(args: string[]): Promise<void> {
       const entry = fileToEntry(args[++i])
       images.push(entry)
     } else if (arg === '--file' && i + 1 < args.length) {
+      // --file 强制以文档方式发送（sendDocument），不按扩展名归类
+      // 这样可绕过 Telegram 对 photo 尺寸的限制（PHOTO_INVALID_DIMENSIONS）
       const entry = fileToEntry(args[++i])
-      // 按扩展名自动分类
-      if (IMAGE_EXTS.has(extname(args[i]).toLowerCase())) {
-        images.push(entry)
-      } else {
-        files.push(entry)
-      }
+      files.push(entry)
     } else if (arg === '--stdin') {
       useStdin = true
     } else if (arg === '--platform' && i + 1 < args.length) {

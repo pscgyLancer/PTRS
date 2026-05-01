@@ -55,7 +55,8 @@ const helpMenuGroups: HelpMenuGroup[] = [
     title: '📊 系统',
     items: [
       { command: '/status', desc: '查看当前状态', action: 'act:/status' },
-      { command: '/restart', desc: '重新加载配置', action: 'act:/restart' },
+      { command: '/reload', desc: '重新加载配置', action: 'act:/reload' },
+      { command: '/restart', desc: '重新编译并重启', action: 'act:/restart' },
     ],
   },
 ]
@@ -86,7 +87,8 @@ const menuCommands: { command: string; label: string; desc: string }[][] = [
   ],
   [
     { command: 'clear', label: '清除会话', desc: '清除会话' },
-    { command: 'restart', label: '重新加载配置', desc: '重新加载配置' },
+    { command: 'reload', label: '重载配置', desc: '重新加载配置' },
+    { command: 'restart', label: '重启进程', desc: '重新编译并重启进程' },
     { command: 'help', label: '帮助', desc: '帮助中心' },
   ],
 ]

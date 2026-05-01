@@ -1,7 +1,8 @@
 // 消息处理引擎
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, unlinkSync, watch, type FSWatcher } from 'fs'
-import { execSync } from 'child_process'
+import { execSync, spawn } from 'child_process'
+import { fileURLToPath } from 'url'
 import { isAbsolute, resolve, join } from 'path'
 import { homedir } from 'os'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'http'
@@ -2258,8 +2259,8 @@ export class Engine {
         break
       }
 
-      case 'restart': {
-        // 重新加载配置（不重启进程）：UI / 模型 / 模式 / 日志 / MCP
+      case 'reload': {
+        // 热加载配置（不重启进程）：UI / 模型 / 模式 / 日志 / MCP
         await platform.send(chatId, '⚙️ 正在重新加载配置…')
         try {
           const newConfig = await loadConfig()
@@ -2309,7 +2310,7 @@ export class Engine {
             `• 流式间隔: ${before.streamingMs}ms → ${this.uiConfig.streaming.intervalMs}ms`,
           ]
           await platform.send(chatId, lines.join('\n'))
-          logger.info('Config reloaded via /restart', {
+          logger.info('Config reloaded via /reload', {
             chatId, platform: platform.name,
             model: this.currentModel, mode: this.currentMode,
           })
@@ -2317,6 +2318,41 @@ export class Engine {
           const errMsg = error instanceof Error ? error.message : String(error)
           await platform.send(chatId, `❌ 重新加载失败: ${errMsg}`)
           logger.error('Config reload failed', { error: errMsg })
+        }
+        break
+      }
+
+      case 'restart': {
+        // 重新编译 + 重启进程：npm run build 后 spawn 新进程，老进程退出
+        await platform.send(chatId, '🔧 正在重新编译并重启进程，请稍候…')
+        try {
+          // 项目根目录：从 dist/core/engine.js 上跳两级
+          const projectRoot = resolve(fileURLToPath(import.meta.url), '..', '..', '..')
+          const isWin = process.platform === 'win32'
+          const shellCmd = 'npm run build && npm start'
+          const child = spawn(
+            isWin ? 'cmd' : 'sh',
+            isWin ? ['/c', shellCmd] : ['-c', shellCmd],
+            {
+              cwd: projectRoot,
+              detached: true,
+              stdio: 'ignore',
+              windowsHide: true,
+            }
+          )
+          child.unref()
+          logger.info('Restart triggered: rebuild + relaunch', {
+            chatId, platform: platform.name, projectRoot, childPid: child.pid,
+          })
+          await platform.send(chatId, `✅ 已派发重新构建与启动（PID=${child.pid}），当前进程将在 1 秒后退出。`)
+          setTimeout(() => {
+            this.shutdown()
+            process.exit(0)
+          }, 1000)
+        } catch (error) {
+          const errMsg = error instanceof Error ? error.message : String(error)
+          await platform.send(chatId, `❌ 重启失败: ${errMsg}`)
+          logger.error('Restart failed', { error: errMsg })
         }
         break
       }
@@ -3323,12 +3359,16 @@ export class Engine {
           return
         }
 
+        // caption 归属优先级：images[0] > files[0] > 单独文本
+        let captionConsumed = false
+
         // 发送图片（如有 message 则作为第一张图片的 caption）
         if (body.images?.length) {
           for (let i = 0; i < body.images.length; i++) {
             const img = body.images[i]
             const buffer = Buffer.from(img.data, 'base64')
             const caption = i === 0 ? body.message : undefined
+            if (i === 0 && body.message) captionConsumed = true
             if (platform.sendImage) {
               await platform.sendImage(chatId, buffer, caption, img.fileName)
             } else {
@@ -3336,21 +3376,27 @@ export class Engine {
               await platform.send(chatId, text)
             }
           }
-        } else if (body.message) {
-          // 没有图片时才单独发送文本
-          await platform.send(chatId, body.message)
         }
 
-        // 发送文件
-        if (body.files) {
-          for (const f of body.files) {
+        // 发送文件（无图片时把 message 作为第一个文件的 caption）
+        if (body.files?.length) {
+          for (let i = 0; i < body.files.length; i++) {
+            const f = body.files[i]
             const buffer = Buffer.from(f.data, 'base64')
+            const caption = (i === 0 && !captionConsumed) ? body.message : undefined
+            if (i === 0 && !captionConsumed && body.message) captionConsumed = true
             if (platform.sendFile) {
-              await platform.sendFile(chatId, buffer, f.fileName)
+              await platform.sendFile(chatId, buffer, f.fileName, caption)
             } else {
-              await platform.send(chatId, `[文件: ${f.fileName}]`)
+              const text = caption ? `[文件: ${f.fileName}] ${caption}` : `[文件: ${f.fileName}]`
+              await platform.send(chatId, text)
             }
           }
+        }
+
+        // 仅有文本（无图无文件）时单独发送
+        if (!captionConsumed && body.message && !body.images?.length && !body.files?.length) {
+          await platform.send(chatId, body.message)
         }
 
         res.writeHead(200, { 'Content-Type': 'application/json' })

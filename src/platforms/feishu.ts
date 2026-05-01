@@ -53,7 +53,8 @@ const helpGroups: HelpCardGroup[] = [
     title: '系统',
     items: [
       { command: '/status', desc: '查看当前状态', action: 'nav:/status' },
-      { command: '/restart', desc: '重新加载配置', action: 'act:/restart' },
+      { command: '/reload', desc: '重新加载配置', action: 'act:/reload' },
+      { command: '/restart', desc: '重新编译并重启', action: 'act:/restart' },
     ],
   },
 ]
