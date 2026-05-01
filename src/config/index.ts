@@ -34,7 +34,7 @@ const defaultConfig: AppConfig = {
     streaming: { enabled: true, intervalMs: 200 },
     footer: { enabled: true, status: true, elapsed: true, model: true, workDir: true, cost: true },
     thinking: { enabled: true, collapsible: true, maxLength: 1500 },
-    toolSummary: { enabled: true },
+    toolSummary: { enabled: true, collapsible: true, maxTools: 8, maxInputLength: 1200, maxOutputLength: 1200 },
   },
 }
 

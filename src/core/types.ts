@@ -224,10 +224,25 @@ export interface ModelOption {
   label: string
 }
 
+/** Claude 思考过程（extended thinking）配置 */
+export interface ClaudeThinkingConfig {
+  /**
+   * 思考模式：
+   * - 'adaptive': 模型自适应决定（默认）。简单问题模型可能不思考 → 没有折叠面板
+   * - 'enabled': 强制启用，使用 budgetTokens 预算（适合 IM 场景测试折叠效果）
+   * - 'disabled': 关闭思考
+   */
+  mode?: 'adaptive' | 'enabled' | 'disabled'
+  /** 仅 mode='enabled' 时使用，默认 8000 */
+  budgetTokens?: number
+}
+
 /** Claude 专属配置 */
 export interface ClaudeConfig {
   /** Claude 可选模型列表 */
   models?: ModelOption[]
+  /** 思考过程配置 */
+  thinking?: ClaudeThinkingConfig
 }
 
 /** Codex Agent 配置 */
@@ -278,6 +293,14 @@ export interface ThinkingConfig {
 export interface ToolSummaryConfig {
   /** 完成后是否追加"使用工具汇总"折叠卡片，默认 true */
   enabled?: boolean
+  /** 是否折叠展示（飞书 collapsible_panel / TG blockquote expandable），默认 true */
+  collapsible?: boolean
+  /** 最多显示的工具条目数（超出会显示"已省略 N 个"），默认 8 */
+  maxTools?: number
+  /** 单条工具的 input 最大字符长度（超出截断），默认 1200 */
+  maxInputLength?: number
+  /** 单条工具的 output 最大字符长度（超出截断），默认 1200 */
+  maxOutputLength?: number
 }
 
 /** UI 配置（统一 streaming/footer/thinking/toolSummary） */
@@ -406,6 +429,8 @@ export type CommandType =
   | 'whoami'
   | 'chatlog'
   | 'agent'
+  | 'restart'
+  | 'loop'
 
 /** 命令解析结果 */
 export interface ParsedCommand {

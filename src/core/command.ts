@@ -23,6 +23,8 @@ const COMMANDS: CommandType[] = [
   'whoami',
   'chatlog',
   'agent',
+  'restart',
+  'loop',
 ]
 
 /** 无需权限检查的命令 */
@@ -80,5 +82,7 @@ export function getHelpText(): string {
   /status            - 查看当前会话状态
   /skills            - 列出可用技能/工具
   /chatlog [level]   - 查看运行日志
+  /loop <interval> <cmd> - 循环执行命令 (例: /loop 5m /git-push，默认 10m)
+  /restart           - 重新加载配置（model / mode / UI / 日志 / MCP）
   /help              - 显示此帮助`
 }

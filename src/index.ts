@@ -32,6 +32,7 @@ export default async function main() {
     systemPrompt: config.agent.systemPrompt,
     settingSources: config.agent.settingSources,
     cwd: workDir,
+    thinking: config.claude?.thinking,
   })
   agents.set('claude', claudeAgent)
 

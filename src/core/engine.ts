@@ -8,6 +8,7 @@ import { createServer, type Server, type IncomingMessage, type ServerResponse } 
 import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, PermissionResult, StreamingController, DirCardData, StatusCardData, SessionListCardData, SkillsCardData, McpCardData, AgentEvent, McpServerConfig, UIConfig } from './types.js'
 import { SessionManager } from './session.js'
 import { parseCommand, getHelpText, isPublicCommand } from './command.js'
+import { loadConfig } from '../config/index.js'
 import { logger } from '../utils/logger.js'
 import { DirHistory } from './dir-history.js'
 import { SkillRegistry, buildSkillInvocationPrompt, type Skill } from './skill.js'
@@ -36,7 +37,13 @@ interface ResolvedUI {
   streaming: { enabled: boolean; intervalMs: number }
   footer: { enabled: boolean; status: boolean; elapsed: boolean; model: boolean; workDir: boolean; cost: boolean }
   thinking: { enabled: boolean; collapsible: boolean; maxLength: number }
-  toolSummary: { enabled: boolean }
+  toolSummary: {
+    enabled: boolean
+    collapsible: boolean
+    maxTools: number
+    maxInputLength: number
+    maxOutputLength: number
+  }
 }
 
 /** 引擎配置 */
@@ -743,25 +750,27 @@ export class Engine {
         break
 
       case 'thinking':
-        // 思考过程 - 追加到统一状态的 thinking 区域
-        if (event.content) {
-          // 记录开始时间（首次 thinking）
-          const isFirstThinking = !state.thinkingStartTime || state.thinkingContent === ''
+        // 思考过程 - 即使内容为空也要标记思考已开始（部分模型/网关只返回加密签名，无明文 thinking_delta）
+        {
+          const isFirstThinking = !state.thinkingStartTime
           if (!state.thinkingStartTime) {
             state.thinkingStartTime = new Date()
           }
           // 新一轮 thinking 到达，清除上一轮的结束时间
           state.thinkingEndTime = undefined
-          // 追加 thinking 内容（多段 thinking 可能分多次到达）
-          if (state.thinkingContent) {
-            state.thinkingContent += event.content
-          } else {
-            state.thinkingContent = event.content
+          // 追加 thinking 内容（多段 thinking 可能分多次到达；空内容只用于标记已开始）
+          if (event.content) {
+            if (state.thinkingContent) {
+              state.thinkingContent += event.content
+            } else {
+              state.thinkingContent = event.content
+            }
           }
           logger.debug('Thinking event', {
             isFirstThinking,
             hasMessageId: !!state.messageId,
-            thinkingLen: state.thinkingContent.length
+            thinkingLen: state.thinkingContent.length,
+            empty: !event.content,
           })
           // 首次 thinking 强制立即发送，确保在 tool_use 之前显示
           await this.editOrSend(platform, chatId, isFirstThinking)
@@ -922,6 +931,10 @@ export class Engine {
       },
       toolSummary: {
         enabled: ui?.toolSummary?.enabled ?? true,
+        collapsible: ui?.toolSummary?.collapsible ?? true,
+        maxTools: ui?.toolSummary?.maxTools ?? 8,
+        maxInputLength: ui?.toolSummary?.maxInputLength ?? 1200,
+        maxOutputLength: ui?.toolSummary?.maxOutputLength ?? 1200,
       },
     }
   }
@@ -977,9 +990,11 @@ export class Engine {
   /** 构建 TG 思考过程区块（HTML，带预算控制） */
   private buildThinkingHtml(state: ChatMessageState, budget: number): string {
     const cfg = this.uiConfig.thinking
-    if (!cfg.enabled || !state.thinkingContent || budget < 100) return ''
-    const escaped = this.escapeHtml(state.thinkingContent)
-    const maxLen = Math.min(Math.max(budget, 200), cfg.maxLength)
+    if (!cfg.enabled || !state.thinkingStartTime || budget < 60) return ''
+    // 模型未返回明文思考时（如部分网关只发 signature），用占位提示
+    const rawContent = state.thinkingContent || '_（模型未返回思考过程明文，已加密保护）_'
+    const escaped = this.escapeHtml(rawContent)
+    const maxLen = Math.min(Math.max(budget, 100), cfg.maxLength)
     const truncated = escaped.length > maxLen ? escaped.slice(0, maxLen) + '...' : escaped
     const tag = cfg.collapsible ? '<blockquote expandable>' : '<blockquote>'
     const title = this.getThinkingTitle(state)
@@ -989,10 +1004,11 @@ export class Engine {
   /** 构建飞书思考过程元素（折叠/普通） */
   private buildThinkingFeishu(state: ChatMessageState): Record<string, unknown> | null {
     const cfg = this.uiConfig.thinking
-    if (!cfg.enabled || !state.thinkingContent) return null
-    const truncated = state.thinkingContent.length > cfg.maxLength
-      ? state.thinkingContent.slice(0, cfg.maxLength) + '...'
-      : state.thinkingContent
+    if (!cfg.enabled || !state.thinkingStartTime) return null
+    const rawContent = state.thinkingContent || '_（模型未返回思考过程明文，已加密保护）_'
+    const truncated = rawContent.length > cfg.maxLength
+      ? rawContent.slice(0, cfg.maxLength) + '...'
+      : rawContent
     const title = this.getThinkingTitle(state)
     if (cfg.collapsible) {
       return {
@@ -1028,6 +1044,7 @@ export class Engine {
 
     // 检查是否有实质内容
     const hasContent = state.thinkingContent ||
+                       state.thinkingStartTime ||
                        state.textContent ||
                        state.visibleTools.length > 0
 
@@ -1103,6 +1120,7 @@ export class Engine {
 
     // 检查是否有实质内容
     const hasContent = state.thinkingContent ||
+                       state.thinkingStartTime ||
                        state.textContent ||
                        state.visibleTools.length > 0
 
@@ -1360,9 +1378,10 @@ export class Engine {
     const tools = state.completedTools
     if (tools.length === 0) return ''
     const wrapInCodeBlock = options?.wrapInCodeBlock === true
-    const maxInputLen = wrapInCodeBlock ? 1200 : 2000
-    const maxOutputLen = wrapInCodeBlock ? 1200 : 500
-    const maxTools = wrapInCodeBlock ? 8 : tools.length
+    const cfg = this.uiConfig.toolSummary
+    const maxInputLen = cfg.maxInputLength
+    const maxOutputLen = cfg.maxOutputLength
+    const maxTools = cfg.maxTools
     const toolsToRender = tools.slice(0, maxTools)
 
     const truncateWithHint = (text: string, maxLen: number): string => {
@@ -1474,15 +1493,17 @@ export class Engine {
       const toolSummary = this.buildToolSummaryContent(state, {
         wrapInCodeBlock: platform.name === 'feishu',
       })
+      const useCollapsible = this.uiConfig.toolSummary.collapsible
       logger.debug('Sending tool summary', {
         platform: platform.name,
         toolCount: state.completedTools.length,
         contentLength: toolSummary.length,
+        collapsible: useCollapsible,
         hasCollapsible: !!platform.sendCollapsible,
       })
       try {
         let summaryMsgId = ''
-        if (platform.sendCollapsible) {
+        if (useCollapsible && platform.sendCollapsible) {
           summaryMsgId = await platform.sendCollapsible(chatId, title, toolSummary, { parseMode: 'text' })
         } else {
           summaryMsgId = await platform.send(chatId, `**${title}**\n\n${toolSummary}`, { parseMode: 'Markdown' })
@@ -1556,6 +1577,23 @@ export class Engine {
 
     // 转义剩余文本
     result = this.escapeHtml(result)
+
+    // 标题 (# ~ ######) → 加粗（TG HTML 不支持 h1-h6）
+    // 必须在加粗规则之前处理，否则 ## 会被误判为粗体边界
+    result = result.replace(/^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*$/gm, '<b>$1</b>')
+
+    // 无序列表 (- / * / + 开头) → 圆点
+    result = result.replace(/^[ \t]*[-*+][ \t]+/gm, '• ')
+
+    // 水平分割线 (--- / *** / ___)
+    result = result.replace(/^[ \t]*([-*_])[ \t]*\1[ \t]*\1[-*_ \t]*$/gm, '─────────')
+
+    // 引用 (> ...) — 转为 <blockquote>。注意此时已 escapeHtml，> 变成了 &gt;
+    // 连续的引用行合并为一个 blockquote
+    result = result.replace(/(^|\n)((?:&gt;[ \t]?.*(?:\n|$))+)/g, (_m, lead, block) => {
+      const inner = block.replace(/^&gt;[ \t]?/gm, '').replace(/\n$/, '')
+      return `${lead}<blockquote>${inner}</blockquote>`
+    })
 
     // 粗体 (**...** 或 __...__)
     result = result.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')
@@ -2210,6 +2248,78 @@ export class Engine {
           await platform.send(chatId, '当前平台不支持此功能')
         }
         break
+
+      case 'loop': {
+        // /loop 是 Claude Code 内置 skill（循环执行命令）。
+        // PTRS 不处理循环逻辑，只把原文转给 agent，让 Claude Code SDK 的 skill 系统接管。
+        const passContent = args ? `/loop ${args}` : '/loop'
+        const passThroughMsg: PlatformMessage = { ...msg, content: passContent }
+        await this.processChat(passThroughMsg)
+        break
+      }
+
+      case 'restart': {
+        // 重新加载配置（不重启进程）：UI / 模型 / 模式 / 日志 / MCP
+        await platform.send(chatId, '⚙️ 正在重新加载配置…')
+        try {
+          const newConfig = await loadConfig()
+          const before = {
+            model: this.currentModel,
+            mode: this.currentMode,
+            logLevel: this.appConfig.logLevel,
+            streamingMs: this.uiConfig.streaming.intervalMs,
+          }
+
+          // 1) UI 配置（流式 / footer / thinking / 工具汇总）
+          this.uiConfig = Engine.resolveUiConfig(newConfig.ui)
+
+          // 2) Agent 模型 / 权限模式同步到所有 agent
+          if (newConfig.agent.model && newConfig.agent.model !== this.currentModel) {
+            this.currentModel = newConfig.agent.model
+            for (const [, agent] of this.agents) {
+              if (agent.setModel) agent.setModel(this.currentModel)
+            }
+          }
+          const newMode = newConfig.agent.permissions?.defaultMode
+          if (newMode && newMode !== this.currentMode) {
+            this.currentMode = newMode
+            for (const [, agent] of this.agents) {
+              if (agent.setPermissionMode) agent.setPermissionMode(this.currentMode)
+            }
+          }
+
+          // 3) 日志级别
+          if (newConfig.logLevel) logger.setLevel(newConfig.logLevel)
+
+          // 4) MCP 服务器（如有变更，重新加载）
+          if (newConfig.agent.mcpServers) {
+            for (const [, agent] of this.agents) {
+              if (agent.setMcpServers) agent.setMcpServers(newConfig.agent.mcpServers)
+            }
+          }
+
+          // 5) 替换 appConfig
+          this.appConfig = newConfig
+
+          const lines = [
+            '✅ 配置已重新加载',
+            `• 模型: ${before.model} → ${this.currentModel}`,
+            `• 模式: ${before.mode} → ${this.currentMode}`,
+            `• 日志: ${before.logLevel || 'info'} → ${newConfig.logLevel || 'info'}`,
+            `• 流式间隔: ${before.streamingMs}ms → ${this.uiConfig.streaming.intervalMs}ms`,
+          ]
+          await platform.send(chatId, lines.join('\n'))
+          logger.info('Config reloaded via /restart', {
+            chatId, platform: platform.name,
+            model: this.currentModel, mode: this.currentMode,
+          })
+        } catch (error) {
+          const errMsg = error instanceof Error ? error.message : String(error)
+          await platform.send(chatId, `❌ 重新加载失败: ${errMsg}`)
+          logger.error('Config reload failed', { error: errMsg })
+        }
+        break
+      }
 
       case 'mcp':
         await this.handleMcpCommand(platform, chatId, args)

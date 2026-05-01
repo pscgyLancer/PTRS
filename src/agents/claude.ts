@@ -4,12 +4,13 @@ import { query, listSessions as sdkListSessions } from '@anthropic-ai/claude-age
 import { writeFileSync, mkdirSync, existsSync } from 'fs'
 import { join } from 'path'
 import { homedir } from 'os'
-import type { Agent, AgentEvent, AgentConfig, AgentSessionInfo, Attachment, PermissionHandler, PermissionMode, McpServerConfig } from '../core/types.js'
+import type { Agent, AgentEvent, AgentConfig, AgentSessionInfo, Attachment, PermissionHandler, PermissionMode, McpServerConfig, ClaudeThinkingConfig } from '../core/types.js'
 import { logger } from '../utils/logger.js'
 
 /** Claude Agent 配置 */
 export interface ClaudeAgentOptions extends AgentConfig {
   cwd?: string
+  thinking?: ClaudeThinkingConfig
 }
 
 /** Claude Agent */
@@ -28,13 +29,24 @@ export class ClaudeAgent implements Agent {
       systemPrompt: config.systemPrompt || { type: 'preset', preset: 'claude_code' },
       settingSources: config.settingSources || ['project'],
       cwd: config.cwd || process.cwd(),
+      thinking: config.thinking || { mode: 'adaptive' },
       ...config,
     }
     logger.info('Claude Agent initialized', {
       model: this.config.model,
       mode: this.config.permissions?.defaultMode,
       cwd: this.config.cwd,
+      thinkingMode: this.config.thinking?.mode || 'adaptive',
     })
+  }
+
+  /** 解析 thinking 配置为 SDK ThinkingConfig 形式 */
+  private resolveThinking(): { type: 'adaptive' } | { type: 'enabled'; budgetTokens: number } | { type: 'disabled' } {
+    const cfg = this.config.thinking
+    if (!cfg || cfg.mode === 'adaptive') return { type: 'adaptive' }
+    if (cfg.mode === 'disabled') return { type: 'disabled' }
+    // enabled
+    return { type: 'enabled', budgetTokens: cfg.budgetTokens ?? 8000 }
   }
 
   /** 执行对话 */
@@ -80,9 +92,10 @@ export class ClaudeAgent implements Agent {
           systemPrompt: this.config.systemPrompt,
           settingSources: this.config.settingSources,
           resume: sessionId || undefined,
-          // 启用自适应思考（让 Claude 自动决定何时思考、思考多久），
-          // 这样 SDK 才会在 assistant 消息中输出 `thinking` 块，IM 端才能展示"思考过程"折叠面板
-          thinking: { type: 'adaptive' },
+          // 思考配置（adaptive / enabled+budget / disabled，由 ~/.ptrs/config 的 claude.thinking 决定）。
+          // adaptive 模式下简单问题模型可能不思考；要稳定看到折叠面板可设为
+          // claude.thinking = { mode: "enabled", budgetTokens: 8000 }
+          thinking: this.resolveThinking(),
           // 启用流式增量事件：以 content_block_delta（thinking_delta / text_delta）的形式
           // 实时下发推理和文本，IM 卡片才能逐字流式刷新
           includePartialMessages: true,
@@ -153,7 +166,17 @@ export class ClaudeAgent implements Agent {
           case 'stream_event': {
             // 增量事件：thinking_delta / text_delta 实时流出
             const evt = (msg as unknown as { event?: Record<string, unknown> }).event
-            if (evt && evt.type === 'content_block_delta') {
+            if (!evt) break
+
+            // 模型开了 thinking 块但部分模型/网关只返回 signature，没有 thinking_delta。
+            // 这里在 thinking 块开始时就发一个空的 thinking 事件，engine 据此渲染折叠面板和计时。
+            if (evt.type === 'content_block_start') {
+              const cb = evt.content_block as { type?: string } | undefined
+              if (cb?.type === 'thinking') {
+                streamDeltaSeen = true
+                onEvent({ type: 'thinking', content: '' })
+              }
+            } else if (evt.type === 'content_block_delta') {
               const delta = evt.delta as { type?: string; text?: string; thinking?: string } | undefined
               if (delta?.type === 'thinking_delta' && delta.thinking) {
                 streamDeltaSeen = true
@@ -163,6 +186,12 @@ export class ClaudeAgent implements Agent {
                 streamDeltaSeen = true
                 result += delta.text
                 onEvent({ type: 'text', content: delta.text })
+              }
+              // signature_delta：仅证明模型思考过（加密签名），不含明文。
+              // 我们不发 thinking 事件（已在 content_block_start 通知过），但保留 streamDeltaSeen
+              // 阻止 assistant 兜底重复处理 thinking 块
+              else if (delta?.type === 'signature_delta') {
+                streamDeltaSeen = true
               }
             }
             break

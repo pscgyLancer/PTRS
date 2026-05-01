@@ -47,6 +47,7 @@ const helpMenuGroups: HelpMenuGroup[] = [
     items: [
       { command: '/skills', desc: '列出可用技能', action: 'act:/skills' },
       { command: '/mcp', desc: '管理 MCP 服务器', action: 'act:/mcp' },
+      { command: '/loop', desc: '循环执行命令 (例: /loop 5m /git-push)', action: 'act:/loop' },
     ],
   },
   {
@@ -54,11 +55,10 @@ const helpMenuGroups: HelpMenuGroup[] = [
     title: '📊 系统',
     items: [
       { command: '/status', desc: '查看当前状态', action: 'act:/status' },
+      { command: '/restart', desc: '重新加载配置', action: 'act:/restart' },
     ],
   },
 ]
-
-const defaultHelpGroupKey = 'session'
 
 /**
  * 底部快捷菜单定义（唯一数据源）
@@ -81,10 +81,12 @@ const menuCommands: { command: string; label: string; desc: string }[][] = [
   [
     { command: 'skills', label: '技能列表', desc: '技能列表' },
     { command: 'mcp', label: 'MCP', desc: '管理 MCP 服务器' },
+    { command: 'loop', label: '循环执行', desc: '循环执行命令 (例: /loop 5m /git-push)' },
     { command: 'status', label: '当前状态', desc: '当前状态' },
   ],
   [
     { command: 'clear', label: '清除会话', desc: '清除会话' },
+    { command: 'restart', label: '重新加载配置', desc: '重新加载配置' },
     { command: 'help', label: '帮助', desc: '帮助中心' },
   ],
 ]
@@ -873,73 +875,32 @@ export class TelegramPlatform implements Platform {
       .replace(/'/g, '&#x27;')
   }
 
-  /** 发送帮助菜单 */
-  async sendHelpMenu(chatId: string, groupKey?: string, messageId?: string): Promise<void> {
+  /** 发送帮助菜单（扁平版：所有分组一次性展示，无切换按钮） */
+  async sendHelpMenu(chatId: string, _groupKey?: string, messageId?: string): Promise<void> {
     const { chatId: realChatId, threadId } = this.parseChatId(chatId)
-    const normalizedKey = (groupKey || defaultHelpGroupKey).toLowerCase().trim()
-    const currentGroup = helpMenuGroups.find(g => g.key === normalizedKey) || helpMenuGroups[0]
 
-    // 构建帮助文本
-    const header = `🤖 *PTRS 帮助中心*\n\n`
-    const groupTitle = `*【${currentGroup.title}】*\n\n`
-
-    // 构建命令列表
-    const commandList = currentGroup.items
-      .map(item => `▸ \`${item.command}\` — ${item.desc}`)
-      .join('\n')
-
-    const footer = `\n_💡 点击下方按钮切换分类或执行操作_`
-
-    const text = `${header}${groupTitle}${commandList}${footer}`
-
-    // 构建键盘
-    const keyboard = new InlineKeyboard()
-
-    // 第一行：当前分组指示 + 导航按钮（每组一个，最多4个）
-    const navButtons: { text: string; callback_data: string }[] = helpMenuGroups.map(group => ({
-      text: group.key === currentGroup.key ? `◉ ${group.title}` : `○ ${group.title}`,
-      callback_data: `help:${group.key}`,
-    }))
-
-    // 每行最多 2 个导航按钮
-    for (let i = 0; i < navButtons.length; i += 2) {
-      if (i + 1 < navButtons.length) {
-        keyboard.row(navButtons[i], navButtons[i + 1])
-      } else {
-        keyboard.row(navButtons[i])
-      }
-    }
-
-    // 第二行：快捷操作按钮（当前分组的前3个命令）
-    const quickActions = currentGroup.items.slice(0, 3)
-    if (quickActions.length > 0) {
-      for (const item of quickActions) {
-        keyboard.row({ text: `▶ ${item.command}`, callback_data: item.action })
-      }
-    }
-
-    // 第三行：返回主菜单按钮
-    keyboard.row({ text: '📋 主菜单', callback_data: `help:${defaultHelpGroupKey}` })
+    // 构建帮助文本：标题 + 各分组小标题 + 命令列表
+    const sections = helpMenuGroups.map(group => {
+      const list = group.items.map(item => `▸ \`${item.command}\` — ${item.desc}`).join('\n')
+      return `*${group.title}*\n${list}`
+    })
+    const text = `*PTRS 帮助中心*\n\n${sections.join('\n\n')}`
 
     try {
       if (messageId) {
-        // 编辑已有消息（来自 InlineKeyboard 回调）
         await this.bot.api.editMessageText(realChatId, Number(messageId), text, {
           parse_mode: 'Markdown',
-          reply_markup: keyboard,
         })
       } else {
-        // 发送新消息
         await this.bot.api.sendMessage(realChatId, text, {
           parse_mode: 'Markdown',
-          reply_markup: keyboard,
           message_thread_id: threadId,
         })
       }
     } catch (error) {
       logger.error('Error sending help menu', { chatId: realChatId, error: String(error) })
-      // 降级：发送纯文本帮助
-      await this.send(chatId, `🤖 *PTRS 帮助*\n\n${commandList}`, { parseMode: 'Markdown' })
+      // 降级：去掉 markdown
+      await this.send(chatId, text.replace(/[*`]/g, ''))
     }
   }
 

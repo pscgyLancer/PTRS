@@ -30,7 +30,16 @@
       { "key": "claude-sonnet-4-6", "label": "Sonnet 4.6" },
       { "key": "claude-opus-4-6", "label": "Opus 4.6" },
       { "key": "claude-haiku-4-5-20251001", "label": "Haiku 4.5" }
-    ]
+    ],
+
+    // 思考过程（extended thinking）配置
+    //   mode: "adaptive"  → 模型自适应（默认）。简单问题不思考 → IM 不出折叠面板
+    //         "enabled"   → 强制思考，使用 budgetTokens 预算（适合稳定看到折叠效果）
+    //         "disabled"  → 关闭思考
+    "thinking": {
+      "mode": "adaptive",
+      "budgetTokens": 8000
+    }
   },
 
   // ==================== Codex 专属配置 ====================
@@ -112,7 +121,11 @@
 
     // 使用工具汇总（对话完成后追加的折叠卡片，列出所有调用过的工具及输入/输出）
     "toolSummary": {
-      "enabled": true         // 关闭则不发送工具汇总卡片
+      "enabled": true,         // 关闭则不发送工具汇总卡片
+      "collapsible": true,     // 折叠展示（点击展开），关闭则始终展开
+      "maxTools": 8,           // 最多显示工具条目数（超出显示"已省略 N 个"）
+      "maxInputLength": 1200,  // 单条工具 input 截断长度
+      "maxOutputLength": 1200  // 单条工具 output 截断长度
     }
   },
 
