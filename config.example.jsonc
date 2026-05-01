@@ -81,5 +81,40 @@
     }
   ],
 
+  // ==================== UI 配置（飞书+Telegram 统一）====================
+  // 参考 larksuite/openclaw-lark 的卡片设计：
+  //   - 流式输出：消息卡片实时更新内容
+  //   - 思考过程：可折叠面板（飞书 collapsible_panel / TG blockquote expandable）
+  //   - footer：状态（思考中/调用工具/生成中/完成）+ 耗时 + 模型 + 工作目录 + 成本
+  "ui": {
+    // 流式输出
+    "streaming": {
+      "enabled": true,        // 是否启用流式输出
+      "intervalMs": 200       // 节流间隔（ms），飞书要求 ≥ 200（5 QPS 限制）
+    },
+
+    // 消息底部 footer（每条 AI 消息底部状态栏）
+    "footer": {
+      "enabled": true,
+      "status": true,         // 显示状态：🤔 思考中 / 🛠 调用工具 / 💬 生成中 / ✅ 完成
+      "elapsed": true,        // 显示耗时（如 "5s"）
+      "model": true,          // 显示模型名
+      "workDir": true,        // 显示工作目录名
+      "cost": true            // 完成时显示 token/成本
+    },
+
+    // 思考过程（thinking）展示
+    "thinking": {
+      "enabled": true,
+      "collapsible": true,    // 折叠展示（点击展开），关闭则始终展开
+      "maxLength": 1500       // 最大字符长度（超出截断）
+    },
+
+    // 使用工具汇总（对话完成后追加的折叠卡片，列出所有调用过的工具及输入/输出）
+    "toolSummary": {
+      "enabled": true         // 关闭则不发送工具汇总卡片
+    }
+  },
+
   "logLevel": "info"
 }

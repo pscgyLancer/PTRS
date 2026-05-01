@@ -30,6 +30,12 @@ const defaultConfig: AppConfig = {
   },
   platforms: {},
   projects: [],
+  ui: {
+    streaming: { enabled: true, intervalMs: 200 },
+    footer: { enabled: true, status: true, elapsed: true, model: true, workDir: true, cost: true },
+    thinking: { enabled: true, collapsible: true, maxLength: 1500 },
+    toolSummary: { enabled: true },
+  },
 }
 
 /** 获取示例配置文件路径 */
@@ -625,6 +631,13 @@ export async function loadConfig(configPath?: string): Promise<AppConfig> {
 
   // 合并 agent：默认 < claude(非codex) < codexToml < projectConfig
   // 合并 codex：codexToml < projectConfig
+  // 合并 ui：默认 < projectConfig（深合并三个子段）
+  const mergedUi = {
+    streaming: { ...defaultConfig.ui!.streaming, ...projectConfig.ui?.streaming },
+    footer: { ...defaultConfig.ui!.footer, ...projectConfig.ui?.footer },
+    thinking: { ...defaultConfig.ui!.thinking, ...projectConfig.ui?.thinking },
+    toolSummary: { ...defaultConfig.ui!.toolSummary, ...projectConfig.ui?.toolSummary },
+  }
   const finalConfig: AppConfig = {
     agentType: projectConfig.agentType || defaultConfig.agentType,
     agent: {
@@ -640,6 +653,7 @@ export async function loadConfig(configPath?: string): Promise<AppConfig> {
     },
     platforms: projectConfig.platforms || defaultConfig.platforms,
     projects: projectConfig.projects || defaultConfig.projects,
+    ui: mergedUi,
     logLevel,
   }
 

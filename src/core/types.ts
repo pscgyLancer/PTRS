@@ -240,6 +240,54 @@ export interface CodexConfig {
   models?: ModelOption[]
 }
 
+/** 流式输出配置（飞书+TG 统一） */
+export interface StreamingConfig {
+  /** 是否启用流式输出（关闭后仅在 done 时发送最终消息），默认 true */
+  enabled?: boolean
+  /** 流式更新节流间隔（ms），默认 150 */
+  intervalMs?: number
+}
+
+/** 消息底部 footer 配置（飞书+TG 统一） */
+export interface FooterConfig {
+  /** 是否显示 footer，默认 true */
+  enabled?: boolean
+  /** 显示当前状态（🤔 思考中 / 🛠 调用工具 / 💬 生成中 / ✅ 完成），默认 true */
+  status?: boolean
+  /** 显示耗时，默认 true */
+  elapsed?: boolean
+  /** 显示模型名，默认 true */
+  model?: boolean
+  /** 显示工作目录名，默认 true */
+  workDir?: boolean
+  /** 完成时显示成本/Token 用量，默认 true */
+  cost?: boolean
+}
+
+/** 思考过程展示配置（飞书+TG 统一） */
+export interface ThinkingConfig {
+  /** 是否展示思考过程，默认 true */
+  enabled?: boolean
+  /** 是否使用可折叠面板（飞书 collapsible_panel / TG <blockquote expandable>），默认 true */
+  collapsible?: boolean
+  /** 思考内容最大字符长度（超出截断），默认 1500 */
+  maxLength?: number
+}
+
+/** 工具汇总配置 */
+export interface ToolSummaryConfig {
+  /** 完成后是否追加"使用工具汇总"折叠卡片，默认 true */
+  enabled?: boolean
+}
+
+/** UI 配置（统一 streaming/footer/thinking/toolSummary） */
+export interface UIConfig {
+  streaming?: StreamingConfig
+  footer?: FooterConfig
+  thinking?: ThinkingConfig
+  toolSummary?: ToolSummaryConfig
+}
+
 /** 应用配置 */
 export interface AppConfig {
   /** Agent 类型: claude | codex，默认 claude */
@@ -254,6 +302,8 @@ export interface AppConfig {
     feishu?: FeishuConfig
   }
   projects: ProjectConfig[]
+  /** UI 配置（流式输出/footer/thinking，飞书与 Telegram 统一） */
+  ui?: UIConfig
   /** 日志级别：debug | info | warn | error */
   logLevel?: 'debug' | 'info' | 'warn' | 'error'
 }

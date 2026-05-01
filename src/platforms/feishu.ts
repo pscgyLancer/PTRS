@@ -1578,13 +1578,22 @@ export class FeishuPlatform implements Platform {
   /** 发送消息（飞书统一使用卡片），返回 messageId */
   async send(chatId: string, text: string, options?: SendOptions): Promise<string> {
     const sessionKey = `feishu:${chatId}`
+    // 如果 text 已经是构建好的卡片 JSON（schema 2.0），直接透传，避免被再次包装成 markdown 元素
+    const trimmed = text.trimStart()
+    const isPrebuiltCard =
+      trimmed.startsWith('{') &&
+      (trimmed.includes('"schema"') || trimmed.includes('"body"')) &&
+      trimmed.includes('"elements"')
+    const content = isPrebuiltCard
+      ? text
+      : buildCard(text, options?.inlineKeyboard, sessionKey)
     try {
       const result = await this.client.im.message.create({
         params: { receive_id_type: 'chat_id' },
         data: {
           receive_id: chatId,
           msg_type: 'interactive',
-          content: buildCard(text, options?.inlineKeyboard, sessionKey),
+          content,
         },
       })
       return result.data?.message_id || ''
