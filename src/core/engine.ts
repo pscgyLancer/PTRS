@@ -1423,23 +1423,6 @@ export class Engine {
     })
   }
 
-  /** 构建思考过程 Markdown 块（引用块渲染，无折叠）
-   *  用于纯 markdown 平台（如微信 ilink）。 */
-  private buildThinkingMarkdown(state: ChatMessageState): string {
-    const cfg = this.uiConfig.thinking
-    if (!cfg.enabled || !state.thinkingStartTime) return ''
-    const blockEnded = !!state.thinkingEndTime || state.hasSentFinal
-    if (!state.thinkingContent && !blockEnded) return ''
-    const rawContent = state.thinkingContent || '（模型未返回思考过程明文，已加密保护）'
-    const truncated = rawContent.length > cfg.maxLength
-      ? rawContent.slice(0, cfg.maxLength) + '…'
-      : rawContent
-    const title = this.getThinkingTitle(state).zh
-    // 把每行都加 "> " 前缀渲染为 markdown 引用块（微信 / 通用 markdown 客户端均支持）
-    const quoted = truncated.split('\n').map(line => `> ${line}`).join('\n')
-    return `> 💭 **${title}**\n>\n${quoted}`
-  }
-
   /** 构建 footer 的 Markdown 渲染（全平台 plain 文本一致，斜体包装弱化为次要信息） */
   private buildFooterMarkdown(
     state: ChatMessageState,
@@ -1457,18 +1440,16 @@ export class Engine {
     return `\n\n---\n${lines.join('\n')}`
   }
 
-  /** 构建最终消息的纯 Markdown 内容（用于不支持 HTML / 飞书卡片的平台，例如微信 ilink） */
+  /** 构建最终消息的纯 Markdown 内容（用于不支持 HTML / 飞书卡片的平台，例如微信 ilink）
+   *  注意：微信只渲染最终回复 + footer，不显示 thinking 块。 */
   private buildFinalMarkdown(
     state: ChatMessageState,
     costUSD?: number,
     inputTokens?: number,
     outputTokens?: number,
   ): string {
-    const parts: string[] = []
-    const thinking = this.buildThinkingMarkdown(state)
-    if (thinking) parts.push(thinking)
-    if (state.textContent) parts.push(state.textContent)
-    const result = parts.join('\n\n') + this.buildFooterMarkdown(state, costUSD, inputTokens, outputTokens)
+    const text = state.textContent || ''
+    const result = text + this.buildFooterMarkdown(state, costUSD, inputTokens, outputTokens)
     return result.trim() || '已完成'
   }
   private buildToolSummaryContent(
