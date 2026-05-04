@@ -122,7 +122,7 @@ export class ClaudeAgent implements Agent {
           // 始终启用权限回调，用于处理特殊情况（如 .claude/skills/ 目录）
           canUseTool: handler
             ? async (toolName, input, opts) => {
-                logger.info('canUseTool called', { toolName, isBypass })
+                logger.debug('canUseTool called', { toolName, isBypass })
                 const requestId = `perm-${Date.now()}-${++this.requestCounter}`
                 return handler(toolName, input, {
                   title: opts.title,

@@ -207,12 +207,16 @@ export interface TelegramConfig extends PlatformConfigBase {
   token: string
   /** 代理地址，如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080 */
   proxy?: string
+  /** 平台级 UI 覆盖（覆盖全局 ui.thinking 等） */
+  ui?: PlatformUIOverride
 }
 
 /** 飞书配置 */
 export interface FeishuConfig extends PlatformConfigBase {
   appId: string
   appSecret: string
+  /** 平台级 UI 覆盖（覆盖全局 ui.thinking 等） */
+  ui?: PlatformUIOverride
 }
 
 /** 个人微信（ilink bot）配置 */
@@ -231,6 +235,8 @@ export interface WeixinConfig extends PlatformConfigBase {
   longPollTimeoutMs?: number
   /** HTTP 代理（仅 ilink API 使用，CDN 始终直连） */
   proxy?: string
+  /** 平台级 UI 覆盖（注意：微信目前不渲染 thinking 块，此字段当前无实际效果，保留以备未来扩展） */
+  ui?: PlatformUIOverride
 }
 
 /** 项目配置 */
@@ -300,7 +306,7 @@ export interface FooterConfig {
   cost?: boolean
 }
 
-/** 思考过程展示配置（飞书+TG 统一） */
+/** 思考过程展示配置（飞书+TG 统一，可被平台级覆盖） */
 export interface ThinkingConfig {
   /** 是否展示思考过程，默认 true */
   enabled?: boolean
@@ -308,6 +314,19 @@ export interface ThinkingConfig {
   collapsible?: boolean
   /** 思考内容最大字符长度（超出截断），默认 1500 */
   maxLength?: number
+  /**
+   * 仅收到加密签名（无明文 thinking_delta，例如 Claude 4 默认 / display:"omitted" /
+   * redacted_thinking / 第三方网关脱敏）时如何渲染，默认 'hide'：
+   * - 'hide'        完全不渲染思考块（参考 lobehub：没明文就不展示）
+   * - 'placeholder' 渲染占位文字 "_（模型未返回思考过程明文，已加密保护）_"
+   * - 'badge'       仅渲染标题（如"思考了 X.Xs"），不带正文
+   */
+  encryptedFallback?: 'hide' | 'placeholder' | 'badge'
+}
+
+/** 平台级 UI 覆盖（目前仅支持 thinking，按需扩展） */
+export interface PlatformUIOverride {
+  thinking?: ThinkingConfig
 }
 
 /** 工具汇总配置 */

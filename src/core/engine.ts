@@ -6,7 +6,7 @@ import { fileURLToPath } from 'url'
 import { isAbsolute, resolve, join } from 'path'
 import { homedir } from 'os'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'http'
-import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, PermissionResult, StreamingController, DirCardData, StatusCardData, SessionListCardData, SkillsCardData, McpCardData, AgentEvent, McpServerConfig, UIConfig } from './types.js'
+import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, PermissionResult, StreamingController, DirCardData, StatusCardData, SessionListCardData, SkillsCardData, McpCardData, AgentEvent, McpServerConfig, UIConfig, ThinkingConfig, PlatformUIOverride } from './types.js'
 import { SessionManager } from './session.js'
 import { parseCommand, getHelpText, isPublicCommand } from './command.js'
 import { loadConfig } from '../config/index.js'
@@ -45,11 +45,19 @@ const REPLY_QUICK_ACTIONS = [
   ],
 ]
 
+/** 解析后的思考过程配置 */
+interface ResolvedThinking {
+  enabled: boolean
+  collapsible: boolean
+  maxLength: number
+  encryptedFallback: 'hide' | 'placeholder' | 'badge'
+}
+
 /** 解析后的 UI 配置（保证字段都有值） */
 interface ResolvedUI {
   streaming: { enabled: boolean; intervalMs: number }
   footer: { enabled: boolean; status: boolean; elapsed: boolean; model: boolean; workDir: boolean; cost: boolean }
-  thinking: { enabled: boolean; collapsible: boolean; maxLength: number }
+  thinking: ResolvedThinking
   toolSummary: {
     enabled: boolean
     collapsible: boolean
@@ -147,6 +155,8 @@ export class Engine {
   private disabledMcpServers = new Set<string>()
   /** 解析后的 UI 配置（流式/footer/thinking） */
   private uiConfig: ResolvedUI
+  /** 每个平台的有效 thinking 配置（global + 平台 override 合并后的结果） */
+  private platformThinking = new Map<string, ResolvedThinking>()
   /** Claude 默认模型列表（配置未指定时的回退） */
   private static readonly DEFAULT_CLAUDE_MODELS = [
     { key: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
@@ -181,6 +191,7 @@ export class Engine {
     this.platforms = config.platforms
     this.appConfig = config.appConfig
     this.uiConfig = Engine.resolveUiConfig(config.appConfig.ui)
+    this.rebuildPlatformThinking()
     this.currentMode = config.appConfig.agent.permissions?.defaultMode || 'acceptEdits'
     this.currentModel = config.appConfig.agent.model || (config.appConfig.agentType === 'codex' ? 'o4-mini' : 'claude-sonnet-4-6')
     this.activeAgentName = config.appConfig.agentType || 'claude'
@@ -549,11 +560,11 @@ export class Engine {
       return
     }
 
-    logger.debug('Message received', {
+    logger.info('Message received', {
       platform: msg.platform,
       chatId: msg.chatId,
       userId: msg.userId,
-      content: msg.content.slice(0, 50) + (msg.content.length > 50 ? '...' : '')
+      content: msg.content.slice(0, 200) + (msg.content.length > 200 ? '...' : '')
     })
 
     // 公开命令（无需权限检查）
@@ -937,11 +948,7 @@ export class Engine {
         workDir: ui?.footer?.workDir ?? true,
         cost: ui?.footer?.cost ?? true,
       },
-      thinking: {
-        enabled: ui?.thinking?.enabled ?? true,
-        collapsible: ui?.thinking?.collapsible ?? true,
-        maxLength: ui?.thinking?.maxLength ?? 1500,
-      },
+      thinking: Engine.resolveThinkingConfig(ui?.thinking),
       toolSummary: {
         enabled: ui?.toolSummary?.enabled ?? true,
         collapsible: ui?.toolSummary?.collapsible ?? true,
@@ -950,6 +957,35 @@ export class Engine {
         maxOutputLength: ui?.toolSummary?.maxOutputLength ?? 1200,
       },
     }
+  }
+
+  /** 解析 thinking 配置：override（平台级）覆盖 global，再补默认值 */
+  private static resolveThinkingConfig(global?: ThinkingConfig, override?: ThinkingConfig): ResolvedThinking {
+    return {
+      enabled: override?.enabled ?? global?.enabled ?? true,
+      collapsible: override?.collapsible ?? global?.collapsible ?? true,
+      maxLength: override?.maxLength ?? global?.maxLength ?? 1500,
+      encryptedFallback: override?.encryptedFallback ?? global?.encryptedFallback ?? 'hide',
+    }
+  }
+
+  /** 重新计算每个平台的有效 thinking 配置（global + 平台 override） */
+  private rebuildPlatformThinking(): void {
+    this.platformThinking.clear()
+    const globalT = this.appConfig.ui?.thinking
+    const platforms = this.appConfig.platforms || {}
+    for (const name of Object.keys(platforms) as Array<keyof typeof platforms>) {
+      const p = platforms[name] as { ui?: PlatformUIOverride } | undefined
+      this.platformThinking.set(
+        name as string,
+        Engine.resolveThinkingConfig(globalT, p?.ui?.thinking)
+      )
+    }
+  }
+
+  /** 取指定平台的有效 thinking 配置（无平台覆盖时回退全局解析结果） */
+  private getThinkingCfg(platformName: string): ResolvedThinking {
+    return this.platformThinking.get(platformName) ?? this.uiConfig.thinking
   }
 
   /** 当前消息状态对应的状态标签（仅流式过程中显示，最终消息隐藏） */
@@ -1002,34 +1038,65 @@ export class Engine {
 
   /** 构建 TG 思考过程区块（HTML，带预算控制） */
   private buildThinkingHtml(state: ChatMessageState, budget: number): string {
-    const cfg = this.uiConfig.thinking
+    const cfg = this.getThinkingCfg('telegram')
     if (!cfg.enabled || !state.thinkingStartTime || budget < 60) return ''
-    // 思考块刚开始但 thinking_delta 尚未到达时不渲染，避免闪烁出"加密保护"占位
+    // 思考块刚开始但 thinking_delta 尚未到达时不渲染，避免闪烁
     // 只有 thinking 块结束（出现 text/tool 或对话完成）后仍为空才视为"模型未返回明文"
     const blockEnded = !!state.thinkingEndTime || state.hasSentFinal
-    if (!state.thinkingContent && !blockEnded) return ''
-    // 模型未返回明文思考时（如部分网关只发 signature），用占位提示
-    const rawContent = state.thinkingContent || '_（模型未返回思考过程明文，已加密保护）_'
-    const escaped = this.escapeHtml(rawContent)
+    const hasPlain = !!state.thinkingContent
+    if (!hasPlain && !blockEnded) return ''
+
+    const title = this.getThinkingTitle(state).zh
+
+    // 加密兜底分支：模型只下发了 signature，没有明文 thinking_delta
+    if (!hasPlain) {
+      switch (cfg.encryptedFallback) {
+        case 'hide':
+          return ''
+        case 'badge':
+          // 仅渲染标题（斜体），不带正文 blockquote
+          return `<i>💭 ${this.escapeHtml(title)}</i>`
+        case 'placeholder':
+        default: {
+          const escaped = this.escapeHtml('（模型未返回思考过程明文，已加密保护）')
+          const tag = cfg.collapsible ? '<blockquote expandable>' : '<blockquote>'
+          return `${tag}${title}\n${escaped}</blockquote>`
+        }
+      }
+    }
+
+    // 正常路径：有明文
+    const escaped = this.escapeHtml(state.thinkingContent)
     const maxLen = Math.min(Math.max(budget, 100), cfg.maxLength)
     const truncated = escaped.length > maxLen ? escaped.slice(0, maxLen) + '...' : escaped
     const tag = cfg.collapsible ? '<blockquote expandable>' : '<blockquote>'
-    const title = this.getThinkingTitle(state).zh
     return `${tag}${title}\n${truncated}</blockquote>`
   }
 
   /** 构建飞书思考过程元素（折叠/普通，样式参考 openclaw-lark/builder.ts:486-523） */
   private buildThinkingFeishu(state: ChatMessageState): Record<string, unknown> | null {
-    const cfg = this.uiConfig.thinking
+    const cfg = this.getThinkingCfg('feishu')
     if (!cfg.enabled || !state.thinkingStartTime) return null
-    // 思考块刚开始但 thinking_delta 尚未到达时不渲染，避免闪烁出"加密保护"占位
     const blockEnded = !!state.thinkingEndTime || state.hasSentFinal
-    if (!state.thinkingContent && !blockEnded) return null
+    const hasPlain = !!state.thinkingContent
+    if (!hasPlain && !blockEnded) return null
+
+    const t = this.getThinkingTitle(state)
+
+    // 加密兜底分支
+    if (!hasPlain) {
+      if (cfg.encryptedFallback === 'hide') return null
+      if (cfg.encryptedFallback === 'badge') {
+        // 仅一行灰色标题，不渲染折叠面板
+        return { tag: 'markdown', content: `<font color='grey'>💭 ${t.zh}</font>` }
+      }
+      // 'placeholder'：走原占位逻辑
+    }
+
     const rawContent = state.thinkingContent || '_（模型未返回思考过程明文，已加密保护）_'
     const truncated = rawContent.length > cfg.maxLength
       ? rawContent.slice(0, cfg.maxLength) + '...'
       : rawContent
-    const t = this.getThinkingTitle(state)
     if (cfg.collapsible) {
       return {
         tag: 'collapsible_panel',
@@ -1904,7 +1971,15 @@ export class Engine {
         costUSD,
         inputTokens,
         outputTokens,
+        length: accumulatedText.length,
       })
+      // 单独记录 agent 完整回复内容（JSON 序列化保证单行，避免换行破坏日志格式）
+      if (accumulatedText) {
+        logger.info('Agent final message', {
+          chatId: msg.chatId,
+          content: JSON.stringify(accumulatedText),
+        })
+      }
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error)
       logger.error('Agent error', { chatId: msg.chatId, error: errMsg })
@@ -2391,6 +2466,8 @@ export class Engine {
 
           // 5) 替换 appConfig
           this.appConfig = newConfig
+          // 平台级 thinking 覆盖依赖 appConfig.platforms，须在替换之后重建
+          this.rebuildPlatformThinking()
 
           const lines = [
             '✅ 配置已重新加载',

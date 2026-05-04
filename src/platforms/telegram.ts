@@ -2,6 +2,7 @@
 
 import { Bot, Context, BotError, InlineKeyboard, Keyboard, InputFile } from 'grammy'
 import { HttpsProxyAgent } from 'https-proxy-agent'
+import { ProxyAgent } from 'undici'
 import type { Platform, PlatformMessage, MessageHandler, SendOptions, TelegramConfig, StreamingController, InlineKeyboardRow, Attachment } from '../core/types.js'
 import { logger } from '../utils/logger.js'
 
@@ -125,6 +126,46 @@ const RETRY_CONFIG = {
   DELETE_RETRIES: 5,       // 删除消息重试次数（必须成功）
 } as const
 
+/** 检查 Markdown 实体是否全部闭合（针对 Telegram 旧版 Markdown） */
+function isMarkdownBalanced(text: string): boolean {
+  // 移除转义字符
+  const stripped = text.replace(/\\./g, '')
+  // 三反引号代码块必须成对
+  const triple = (stripped.match(/```/g) || []).length
+  if (triple % 2 !== 0) return false
+  // 移除完整代码块后再检查其他实体，避免代码块内字符干扰
+  const noBlock = stripped.replace(/```[\s\S]*?```/g, '')
+  if ((noBlock.match(/`/g) || []).length % 2 !== 0) return false
+  const noInline = noBlock.replace(/`[^`\n]*`/g, '')
+  if ((noInline.match(/\*/g) || []).length % 2 !== 0) return false
+  if ((noInline.match(/_/g) || []).length % 2 !== 0) return false
+  // 链接 [..](..) 的方括号成对
+  if ((noInline.match(/\[/g) || []).length !== (noInline.match(/\]/g) || []).length) return false
+  return true
+}
+
+/** 在 maxLen 之前寻找安全切分位置：换行优先、且 Markdown 实体已闭合 */
+function findSafeSplit(text: string, maxLen: number): number {
+  if (text.length <= maxLen) return text.length
+
+  // 候选切点：双换行 > 单换行 > 硬切
+  let pos = text.lastIndexOf('\n\n', maxLen)
+  if (pos < maxLen * 0.5) {
+    pos = text.lastIndexOf('\n', maxLen)
+    if (pos < maxLen * 0.5) pos = maxLen
+  }
+
+  // 若实体不平衡，继续向前回退到上一个换行
+  let guard = 0
+  while (pos > 0 && guard++ < 50 && !isMarkdownBalanced(text.slice(0, pos))) {
+    const prev = text.lastIndexOf('\n', pos - 1)
+    if (prev <= 0) break
+    pos = prev
+  }
+
+  return pos > 0 ? pos : maxLen
+}
+
 /** 带指数退避的重试函数 */
 async function withRetry<T>(
   fn: () => Promise<T>,
@@ -139,12 +180,17 @@ async function withRetry<T>(
     } catch (error) {
       lastError = error instanceof Error ? error : new Error(String(error))
       const errStr = lastError.message
-      
+
       // "not modified" 是正常情况（内容未变化），静默返回
       if (errStr.includes('not modified') || errStr.includes('Bad Request: message is not modified')) {
         return undefined as T
       }
-      
+
+      // Markdown/HTML 解析错误是确定性的，重试无意义，立刻抛出让上层降级
+      if (errStr.includes("can't parse entities")) {
+        throw lastError
+      }
+
       const isLastAttempt = attempt === maxRetries
 
       if (isLastAttempt) {
@@ -276,10 +322,13 @@ class TelegramStreamingController implements StreamingController {
     const lastMsgId = this.messageIds[this.messageIds.length - 1]
     if (!lastMsgId) return
 
-    // 如果文本太长，截断
+    // 如果文本太长，按 Markdown 安全位置截断
     let displayText = text
     if (displayText.length > TG_LIMITS.MAX_EDIT_LENGTH - 10) {
-      displayText = displayText.slice(0, TG_LIMITS.MAX_EDIT_LENGTH - 10) + '…'
+      const safeAt = this.parseMode
+        ? findSafeSplit(displayText, TG_LIMITS.MAX_EDIT_LENGTH - 10)
+        : TG_LIMITS.MAX_EDIT_LENGTH - 10
+      displayText = displayText.slice(0, safeAt) + '…'
     }
 
     try {
@@ -330,24 +379,29 @@ class TelegramStreamingController implements StreamingController {
     }
   }
 
-  /** 将文本分割成多个块 */
+  /** 将文本分割成多个块（Markdown 模式下避免切到实体内部） */
   private splitText(text: string): string[] {
     const chunks: string[] = []
     let remaining = text
+    const useMarkdownSafe = !!this.parseMode
 
     while (remaining.length > 0) {
-      let chunk = remaining.slice(0, TG_LIMITS.MAX_MESSAGE_LENGTH)
-
-      // 尝试在换行处分割
-      if (remaining.length > TG_LIMITS.MAX_MESSAGE_LENGTH) {
-        const lastNewline = chunk.lastIndexOf('\n')
-        if (lastNewline > TG_LIMITS.MAX_MESSAGE_LENGTH * 0.8) {
-          chunk = chunk.slice(0, lastNewline)
-        }
+      if (remaining.length <= TG_LIMITS.MAX_MESSAGE_LENGTH) {
+        chunks.push(remaining)
+        break
       }
 
-      chunks.push(chunk)
-      remaining = remaining.slice(chunk.length)
+      let cutAt: number
+      if (useMarkdownSafe) {
+        cutAt = findSafeSplit(remaining, TG_LIMITS.MAX_MESSAGE_LENGTH)
+      } else {
+        cutAt = TG_LIMITS.MAX_MESSAGE_LENGTH
+        const lastNewline = remaining.lastIndexOf('\n', cutAt)
+        if (lastNewline > TG_LIMITS.MAX_MESSAGE_LENGTH * 0.8) cutAt = lastNewline
+      }
+
+      chunks.push(remaining.slice(0, cutAt))
+      remaining = remaining.slice(cutAt)
     }
 
     return chunks
@@ -755,12 +809,19 @@ export class TelegramPlatform implements Platform {
   async send(chatId: string, text: string, options?: SendOptions): Promise<string> {
     const { chatId: realChatId, threadId } = this.parseChatId(chatId)
 
+    // 预校验：若声明 Markdown 但实体不平衡，直接降级为 plain text，避免反复 try-fail
+    let effectiveParseMode = options?.parseMode === 'text' ? undefined : options?.parseMode
+    if (effectiveParseMode === 'Markdown' && !isMarkdownBalanced(text)) {
+      logger.debug('Skip Markdown for unbalanced entities, sending as plain text', { chatId: realChatId })
+      effectiveParseMode = undefined
+    }
+
     try {
       return await withRetry(
         async () => {
           const inlineKb = this.buildInlineKeyboard(options?.inlineKeyboard)
           const result = await this.bot.api.sendMessage(realChatId, text, {
-            parse_mode: options?.parseMode === 'text' ? undefined : options?.parseMode,
+            parse_mode: effectiveParseMode,
             reply_to_message_id: options?.replyTo ? Number(options.replyTo) : undefined,
             reply_markup: this.getReplyMarkup(realChatId, inlineKb),
             message_thread_id: threadId,
@@ -771,9 +832,16 @@ export class TelegramPlatform implements Platform {
         'sendMessage'
       )
     } catch (error) {
-      logger.error('Error sending Telegram message after retries', { chatId: realChatId, error: String(error) })
+      const errStr = String(error)
+      const isParseError = errStr.includes("can't parse entities")
+      // 解析错误是已知的可降级情况，不需要 error 级日志
+      if (isParseError) {
+        logger.debug('Markdown parse failed in send, falling back to plain text', { chatId: realChatId })
+      } else {
+        logger.error('Error sending Telegram message after retries', { chatId: realChatId, error: errStr })
+      }
       // 如果 Markdown 解析失败，尝试发送纯文本（最后一次尝试）
-      if (options?.parseMode === 'Markdown') {
+      if (effectiveParseMode === 'Markdown' || isParseError) {
         try {
           const inlineKb = this.buildInlineKeyboard(options?.inlineKeyboard)
           const result = await this.bot.api.sendMessage(realChatId, text, {
@@ -1049,12 +1117,12 @@ export class TelegramPlatform implements Platform {
       // 构建下载 URL
       const url = `https://api.telegram.org/file/bot${this.config.token}/${file.file_path}`
 
-      // 使用 bot 的 fetch 配置（可能需要代理）
-      const fetchOptions: RequestInit = {}
+      // 注意：Node 原生 fetch（undici）不识别 `agent` 字段，必须用 `dispatcher`
+      const fetchOptions: RequestInit & { dispatcher?: ProxyAgent } = {
+        signal: AbortSignal.timeout(60_000),
+      }
       if (this.config.proxy) {
-        const agent = new HttpsProxyAgent(this.config.proxy)
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        ;(fetchOptions as any).agent = agent
+        fetchOptions.dispatcher = new ProxyAgent(this.config.proxy)
       }
 
       const response = await fetch(url, fetchOptions)
@@ -1074,7 +1142,12 @@ export class TelegramPlatform implements Platform {
         data: base64,
       }
     } catch (error) {
-      logger.error('Error downloading Telegram file', { fileId, error: String(error) })
+      const err = error as Error & { cause?: unknown }
+      logger.error('Error downloading Telegram file', {
+        fileId,
+        error: String(err),
+        cause: err.cause ? String(err.cause) : undefined,
+      })
       return null
     }
   }

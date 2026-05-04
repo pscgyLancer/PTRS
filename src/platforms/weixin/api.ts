@@ -163,7 +163,7 @@ export class ApiClient {
 
   async getConfig(userId: string, contextToken: string): Promise<GetConfigResp> {
     const req: GetConfigReq = {
-      user_id: userId,
+      ilink_user_id: userId,
       context_token: contextToken,
       base_info: { channel_version: CHANNEL_VERSION },
     }

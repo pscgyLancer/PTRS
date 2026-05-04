@@ -206,7 +206,7 @@ export class CodexAgent implements Agent {
 
             if (itemType === 'command_execution') {
               toolUseCount++
-              logger.info('Codex tool started', {
+              logger.debug('Codex tool started', {
                 threadId: threadId || sessionId || '(pending)',
                 toolName: 'Bash',
                 itemType,
@@ -218,7 +218,7 @@ export class CodexAgent implements Agent {
               const toolName = `${item.server}:${item.tool}`
               const argText = safeJsonStringify(item.arguments)
               toolUseCount++
-              logger.info('Codex tool started', {
+              logger.debug('Codex tool started', {
                 threadId: threadId || sessionId || '(pending)',
                 toolName,
                 itemType,
@@ -229,7 +229,7 @@ export class CodexAgent implements Agent {
             } else if (itemType === 'file_change') {
               const desc = item.changes.map(c => `${c.kind} ${c.path}`).join(', ')
               toolUseCount++
-              logger.info('Codex tool started', {
+              logger.debug('Codex tool started', {
                 threadId: threadId || sessionId || '(pending)',
                 toolName: 'Patch',
                 itemType,
@@ -239,7 +239,7 @@ export class CodexAgent implements Agent {
               onEvent({ type: 'tool_use', toolName: 'Patch', toolInput: desc })
             } else if (itemType === 'web_search') {
               toolUseCount++
-              logger.info('Codex tool started', {
+              logger.debug('Codex tool started', {
                 threadId: threadId || sessionId || '(pending)',
                 toolName: 'WebSearch',
                 itemType,
@@ -281,7 +281,7 @@ export class CodexAgent implements Agent {
               case 'command_execution': {
                 const output = item.aggregated_output.trim()
                 toolResultCount++
-                logger.info('Codex tool completed', {
+                logger.debug('Codex tool completed', {
                   threadId: threadId || sessionId || '(pending)',
                   toolName: 'Bash',
                   status: item.status,
@@ -299,7 +299,7 @@ export class CodexAgent implements Agent {
               case 'mcp_tool_call': {
                 const resultText = item.error?.message || safeJsonStringify(item.result) || ''
                 toolResultCount++
-                logger.info('Codex tool completed', {
+                logger.debug('Codex tool completed', {
                   threadId: threadId || sessionId || '(pending)',
                   toolName: `${item.server}:${item.tool}`,
                   status: item.error ? 'error' : 'ok',
@@ -317,7 +317,7 @@ export class CodexAgent implements Agent {
               case 'file_change': {
                 const desc = item.changes.map(c => `${c.kind} ${c.path}`).join('\n')
                 toolResultCount++
-                logger.info('Codex tool completed', {
+                logger.debug('Codex tool completed', {
                   threadId: threadId || sessionId || '(pending)',
                   toolName: 'Patch',
                   status: item.status,
@@ -334,7 +334,7 @@ export class CodexAgent implements Agent {
 
               case 'web_search': {
                 toolResultCount++
-                logger.info('Codex tool completed', {
+                logger.debug('Codex tool completed', {
                   threadId: threadId || sessionId || '(pending)',
                   toolName: 'WebSearch',
                   outputPreview: compactForLog(item.query),

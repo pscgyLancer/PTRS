@@ -72,6 +72,13 @@
       "token": "${TELEGRAM_BOT_TOKEN}",
       // "proxy": "http://127.0.0.1:7890",
       "allowedUsers": []
+      // 平台级 UI 覆盖（可选，未设置则继承全局 ui.thinking）
+      // "ui": {
+      //   "thinking": {
+      //     "enabled": true,
+      //     "encryptedFallback": "hide"   // 此平台对加密思考的兜底策略
+      //   }
+      // }
     },
 
     "feishu": {
@@ -79,6 +86,13 @@
       "appId": "${FEISHU_APP_ID}",
       "appSecret": "${FEISHU_APP_SECRET}",
       "allowedUsers": []
+      // 平台级 UI 覆盖（可选）
+      // "ui": {
+      //   "thinking": {
+      //     "collapsible": true,
+      //     "encryptedFallback": "badge"  // 飞书可单独选择"仅显示思考耗时徽章"
+      //   }
+      // }
     },
 
     // 个人微信（ilink bot 协议）
@@ -129,10 +143,17 @@
     },
 
     // 思考过程（thinking）展示
+    // 此处为全局默认；可在 platforms.<x>.ui.thinking 中按平台覆盖
     "thinking": {
       "enabled": true,
       "collapsible": true,    // 折叠展示（点击展开），关闭则始终展开
-      "maxLength": 1500       // 最大字符长度（超出截断）
+      "maxLength": 1500,      // 最大字符长度（超出截断）
+      // 模型只下发了加密签名（无明文 thinking_delta，常见于 Claude 4 默认 /
+      //   thinking.display:"omitted" / redacted_thinking / 第三方网关脱敏）时如何渲染：
+      //   "hide"        完全不渲染思考块（默认，参考 lobehub 行为）
+      //   "placeholder" 渲染占位文字 "（模型未返回思考过程明文，已加密保护）"
+      //   "badge"       仅渲染标题（如"思考了 X.Xs"），不带正文
+      "encryptedFallback": "hide"
     },
 
     // 使用工具汇总（对话完成后追加的折叠卡片，列出所有调用过的工具及输入/输出）

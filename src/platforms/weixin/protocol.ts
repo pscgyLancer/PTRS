@@ -161,7 +161,7 @@ export interface SendTypingReq {
 }
 
 export interface GetConfigReq {
-  user_id: string
+  ilink_user_id: string
   context_token?: string
   base_info: BaseInfo
 }
