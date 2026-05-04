@@ -34,7 +34,15 @@ function printUsage(): void {
     --caption <text>           图片/文件说明文字
     --platform <name>          指定平台（如 telegram、feishu）
     --chat-id <id>             指定聊天ID
-    --stdin                    从 stdin 读取消息`)
+    --stdin                    从 stdin 读取消息
+  ptrs weixin setup [options]  扫码登录获取 ilink bot token
+    --api-url <url>            ilink API 地址（默认 https://ilinkai.weixin.qq.com）
+    --proxy <url>              HTTP 代理（仅扫码阶段）
+    --qr-image <path>          将二维码保存为 PNG
+    --timeout <seconds>        扫码超时秒数（默认 480）
+    --route-tag <tag>          可选 SKRouteTag 请求头
+    --bot-type <type>          get_bot_qrcode 的 bot_type（默认 3）
+    --debug                    打印 HTTP 调试信息`)
 }
 
 async function readStdin(): Promise<string> {
@@ -151,12 +159,76 @@ async function handleSend(args: string[]): Promise<void> {
   }
 }
 
+async function handleWeixinSetup(args: string[]): Promise<void> {
+  if (args.includes('--help') || args.includes('-h')) {
+    printUsage()
+    process.exit(0)
+  }
+
+  const opts: {
+    apiUrl?: string
+    proxy?: string
+    qrImage?: string
+    timeoutSec?: number
+    routeTag?: string
+    botType?: string
+    debug?: boolean
+  } = {}
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]
+    if (arg === '--api-url' && i + 1 < args.length) opts.apiUrl = args[++i]
+    else if (arg === '--proxy' && i + 1 < args.length) opts.proxy = args[++i]
+    else if (arg === '--qr-image' && i + 1 < args.length) opts.qrImage = args[++i]
+    else if (arg === '--timeout' && i + 1 < args.length) opts.timeoutSec = parseInt(args[++i], 10)
+    else if (arg === '--route-tag' && i + 1 < args.length) opts.routeTag = args[++i]
+    else if (arg === '--bot-type' && i + 1 < args.length) opts.botType = args[++i]
+    else if (arg === '--debug') opts.debug = true
+    else {
+      console.error(`未知参数: ${arg}`)
+      process.exit(1)
+    }
+  }
+
+  const { runQRLogin, renderConfigSnippet } = await import('./platforms/weixin/setup.js')
+  try {
+    const result = await runQRLogin(opts)
+    console.log('')
+    console.log('=== ilink Bot Token ===')
+    console.log(result.botToken)
+    console.log('========================')
+    console.log('')
+    console.log(`ilink_bot_id : ${result.ilinkBotId}`)
+    console.log(`baseUrl      : ${result.baseUrl}`)
+    if (result.ilinkUserId) console.log(`ilink_user_id: ${result.ilinkUserId}`)
+    console.log('')
+    console.log('请将以下片段复制到 ~/.ptrs/config.jsonc 的 platforms 中：')
+    console.log('')
+    console.log(renderConfigSnippet(result))
+    console.log('')
+    console.log('提示: 启动 ptrs 后，先用允许的微信号给机器人发一条消息，完成 context_token 关联。')
+  } catch (err) {
+    console.error(`扫码登录失败: ${(err as Error).message}`)
+    console.error('提示: 若你已有 token，可直接写入 ~/.ptrs/config.jsonc 的 platforms.weixin.token。')
+    process.exit(1)
+  }
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2)
   const subcommand = args[0]
 
   if (subcommand === 'send') {
     await handleSend(args.slice(1))
+  } else if (subcommand === 'weixin') {
+    const sub = args[1]
+    if (sub === 'setup') {
+      await handleWeixinSetup(args.slice(2))
+    } else {
+      console.error(`未知的 weixin 子命令: ${sub || '(空)'}\n`)
+      printUsage()
+      process.exit(1)
+    }
   } else if (subcommand === '--help' || subcommand === '-h') {
     printUsage()
   } else {

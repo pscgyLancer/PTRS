@@ -15,6 +15,18 @@ import { DirHistory } from './dir-history.js'
 import { SkillRegistry, buildSkillInvocationPrompt, type Skill } from './skill.js'
 
 /**
+ * 把毫秒格式化为 "X.Xs" 或 "Mm Ss"（参考 openclaw-lark/builder.ts:180-183）。
+ * <60s 保留一位小数；>=60s 拆成分秒。
+ */
+function formatElapsed(ms: number): string {
+  const seconds = ms / 1000
+  if (seconds < 60) return `${seconds.toFixed(1)}s`
+  const m = Math.floor(seconds / 60)
+  const s = Math.round(seconds % 60)
+  return `${m}m ${s}s`
+}
+
+/**
  * AI 回复消息底部的快捷操作按钮（Telegram InlineKeyboard）
  * 二维数组：每个子数组是一行按钮
  * - label: 按钮显示文本
@@ -992,51 +1004,85 @@ export class Engine {
   private buildThinkingHtml(state: ChatMessageState, budget: number): string {
     const cfg = this.uiConfig.thinking
     if (!cfg.enabled || !state.thinkingStartTime || budget < 60) return ''
+    // 思考块刚开始但 thinking_delta 尚未到达时不渲染，避免闪烁出"加密保护"占位
+    // 只有 thinking 块结束（出现 text/tool 或对话完成）后仍为空才视为"模型未返回明文"
+    const blockEnded = !!state.thinkingEndTime || state.hasSentFinal
+    if (!state.thinkingContent && !blockEnded) return ''
     // 模型未返回明文思考时（如部分网关只发 signature），用占位提示
     const rawContent = state.thinkingContent || '_（模型未返回思考过程明文，已加密保护）_'
     const escaped = this.escapeHtml(rawContent)
     const maxLen = Math.min(Math.max(budget, 100), cfg.maxLength)
     const truncated = escaped.length > maxLen ? escaped.slice(0, maxLen) + '...' : escaped
     const tag = cfg.collapsible ? '<blockquote expandable>' : '<blockquote>'
-    const title = this.getThinkingTitle(state)
+    const title = this.getThinkingTitle(state).zh
     return `${tag}${title}\n${truncated}</blockquote>`
   }
 
-  /** 构建飞书思考过程元素（折叠/普通） */
+  /** 构建飞书思考过程元素（折叠/普通，样式参考 openclaw-lark/builder.ts:486-523） */
   private buildThinkingFeishu(state: ChatMessageState): Record<string, unknown> | null {
     const cfg = this.uiConfig.thinking
     if (!cfg.enabled || !state.thinkingStartTime) return null
+    // 思考块刚开始但 thinking_delta 尚未到达时不渲染，避免闪烁出"加密保护"占位
+    const blockEnded = !!state.thinkingEndTime || state.hasSentFinal
+    if (!state.thinkingContent && !blockEnded) return null
     const rawContent = state.thinkingContent || '_（模型未返回思考过程明文，已加密保护）_'
     const truncated = rawContent.length > cfg.maxLength
       ? rawContent.slice(0, cfg.maxLength) + '...'
       : rawContent
-    const title = this.getThinkingTitle(state)
+    const t = this.getThinkingTitle(state)
     if (cfg.collapsible) {
       return {
         tag: 'collapsible_panel',
+        // 思考进行中默认展开（让用户实时看到进度），结束后折叠节省空间
+        expanded: !blockEnded,
         header: {
-          title: { tag: 'plain_text', content: title },
-          icon: { tag: 'standard_icon', token: 'down-outlined' },
-          icon_position: 'right',
+          title: {
+            tag: 'markdown',
+            content: `💭 ${t.en}`,
+            i18n_content: {
+              zh_cn: `💭 ${t.zh}`,
+              en_us: `💭 ${t.en}`,
+            },
+          },
+          vertical_align: 'center',
+          icon: {
+            tag: 'standard_icon',
+            token: 'down-small-ccm_outlined',
+            size: '16px 16px',
+          },
+          icon_position: 'follow_text',
+          icon_expanded_angle: -180,
         },
-        elements: [{ tag: 'markdown', content: truncated }],
+        border: { color: 'grey', corner_radius: '5px' },
+        vertical_spacing: '8px',
+        padding: '8px 8px 8px 8px',
+        elements: [
+          { tag: 'markdown', content: truncated, text_size: 'notation' },
+        ],
       }
     }
-    return { tag: 'markdown', content: `**${title}**\n${truncated}` }
+    return { tag: 'markdown', content: `💭 **${t.zh}**\n${truncated}` }
   }
 
-  /** 思考过程标题：进行中显示"思考中…"，结束后显示"思考了 X.Xs"（与 openclaw-lark 一致） */
-  private getThinkingTitle(state: ChatMessageState): string {
-    if (!state.thinkingStartTime) return '思考过程'
+  /**
+   * 思考过程标题：进行中显示"思考中… X.Xs"，结束后显示"思考了 X.Xs / Thought for X.Xs"。
+   * 返回双语对象以匹配飞书卡片 i18n_content（样式参考 openclaw-lark/builder.ts:160-183）。
+   */
+  private getThinkingTitle(state: ChatMessageState): { zh: string; en: string } {
+    if (!state.thinkingStartTime) return { zh: '思考过程', en: 'Thinking' }
     // 思考已结束（出现了 text/tool_use 或对话已完成）：显示冻结时间
     const endTime = state.thinkingEndTime || (state.hasSentFinal ? new Date() : null)
     if (endTime) {
-      const sec = (endTime.getTime() - state.thinkingStartTime.getTime()) / 1000
-      return sec >= 0.05 ? `思考了 ${sec.toFixed(1)}s` : '思考过程'
+      const ms = endTime.getTime() - state.thinkingStartTime.getTime()
+      if (ms < 50) return { zh: '思考过程', en: 'Thinking' }
+      const d = formatElapsed(ms)
+      return { zh: `思考了 ${d}`, en: `Thought for ${d}` }
     }
     // 思考进行中：实时显示
-    const sec = (Date.now() - state.thinkingStartTime.getTime()) / 1000
-    return sec >= 0.5 ? `思考中… ${sec.toFixed(1)}s` : '思考中…'
+    const ms = Date.now() - state.thinkingStartTime.getTime()
+    if (ms < 500) return { zh: '思考中…', en: 'Thinking…' }
+    const d = formatElapsed(ms)
+    return { zh: `思考中… ${d}`, en: `Thinking… ${d}` }
   }
 
   /** 构建统一消息的 HTML 内容（Telegram） */
@@ -1286,7 +1332,13 @@ export class Engine {
       // 这里仅作为保底
       return
     }
-    
+
+    // 不支持流式的平台（如微信 ilink）：流式期间完全不发，
+    // 等 done 时由 sendFinalSummaryMessage 一次性发完整 markdown 消息。
+    if (platform.supportsStreaming === false) {
+      return
+    }
+
     // 其他平台：发送普通文本
     const fbState = this.chatStates.get(chatId)
     if (fbState?.textContent) {
@@ -1371,7 +1423,54 @@ export class Engine {
     })
   }
 
-  /** 构建工具汇总消息（纯文本格式，用于不支持 HTML 的平台） */
+  /** 构建思考过程 Markdown 块（引用块渲染，无折叠）
+   *  用于纯 markdown 平台（如微信 ilink）。 */
+  private buildThinkingMarkdown(state: ChatMessageState): string {
+    const cfg = this.uiConfig.thinking
+    if (!cfg.enabled || !state.thinkingStartTime) return ''
+    const blockEnded = !!state.thinkingEndTime || state.hasSentFinal
+    if (!state.thinkingContent && !blockEnded) return ''
+    const rawContent = state.thinkingContent || '（模型未返回思考过程明文，已加密保护）'
+    const truncated = rawContent.length > cfg.maxLength
+      ? rawContent.slice(0, cfg.maxLength) + '…'
+      : rawContent
+    const title = this.getThinkingTitle(state).zh
+    // 把每行都加 "> " 前缀渲染为 markdown 引用块（微信 / 通用 markdown 客户端均支持）
+    const quoted = truncated.split('\n').map(line => `> ${line}`).join('\n')
+    return `> 💭 **${title}**\n>\n${quoted}`
+  }
+
+  /** 构建 footer 的 Markdown 渲染（全平台 plain 文本一致，斜体包装弱化为次要信息） */
+  private buildFooterMarkdown(
+    state: ChatMessageState,
+    costUSD?: number,
+    inputTokens?: number,
+    outputTokens?: number,
+  ): string {
+    const footerText = this.buildFooterPlain(state, { isFinal: true })
+    const costText = this.buildCostLinePlain(costUSD, inputTokens, outputTokens)
+    if (!footerText && !costText) return ''
+    const lines: string[] = []
+    if (footerText) lines.push(`*${footerText}*`)
+    if (costText) lines.push(`*${costText}*`)
+    // 与正文之间用分隔线区隔
+    return `\n\n---\n${lines.join('\n')}`
+  }
+
+  /** 构建最终消息的纯 Markdown 内容（用于不支持 HTML / 飞书卡片的平台，例如微信 ilink） */
+  private buildFinalMarkdown(
+    state: ChatMessageState,
+    costUSD?: number,
+    inputTokens?: number,
+    outputTokens?: number,
+  ): string {
+    const parts: string[] = []
+    const thinking = this.buildThinkingMarkdown(state)
+    if (thinking) parts.push(thinking)
+    if (state.textContent) parts.push(state.textContent)
+    const result = parts.join('\n\n') + this.buildFooterMarkdown(state, costUSD, inputTokens, outputTokens)
+    return result.trim() || '已完成'
+  }
   private buildToolSummaryContent(
     state: ChatMessageState,
     options?: { wrapInCodeBlock?: boolean }
@@ -1476,14 +1575,22 @@ export class Engine {
         }
       }
     } else if (!state.messageId) {
-      // 如果统一消息还没发送（例如只有 text），发送最终消息
-      const finalContent = platform.name === 'telegram'
-        ? this.buildFinalHtml(state, event.costUSD, event.inputTokens, event.outputTokens)
-        : this.buildFinalCard(state, event.costUSD, event.inputTokens, event.outputTokens)
+      // 如果统一消息还没发送（例如只有 text 或不支持流式编辑的平台），发送最终消息
+      let finalContent: string
+      let options: { parseMode: 'HTML' | 'Markdown'; inlineKeyboard?: typeof replyKeyboard } | undefined
 
-      const options = platform.name === 'telegram'
-        ? { parseMode: 'HTML' as const, inlineKeyboard: replyKeyboard }
-        : undefined
+      if (platform.name === 'telegram') {
+        finalContent = this.buildFinalHtml(state, event.costUSD, event.inputTokens, event.outputTokens)
+        options = { parseMode: 'HTML', inlineKeyboard: replyKeyboard }
+      } else if (platform.supportsStreaming === false) {
+        // 不支持流式编辑的纯 markdown 平台（如微信 ilink）
+        finalContent = this.buildFinalMarkdown(state, event.costUSD, event.inputTokens, event.outputTokens)
+        options = { parseMode: 'Markdown' }
+      } else {
+        // 飞书卡片
+        finalContent = this.buildFinalCard(state, event.costUSD, event.inputTokens, event.outputTokens)
+        options = undefined
+      }
 
       await platform.send(chatId, finalContent, options)
     }
@@ -1748,7 +1855,9 @@ export class Engine {
       // 立即发送"思考中"占位消息
       const chatState = this.getChatState(msg.chatId)
       chatState.startTime = new Date()
-      chatState.thinkingStartTime = new Date()
+      // 注意：thinkingStartTime 不在这里预设，必须等真正的 thinking 事件到达再设置；
+      // 否则 buildThinkingHtml 会因为 thinkingStartTime 已存在但 thinkingContent 为空，
+      // 错误地渲染 "（模型未返回思考过程明文，已加密保护）" 占位文字。
       chatState.model = this.getEffectiveModel(chatKey)
       chatState.workDir = this.getEffectiveWorkDir(chatKey)
       await this.editOrSend(platform, msg.chatId, true) // forceSend=true 跳过节流

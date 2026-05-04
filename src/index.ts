@@ -6,6 +6,7 @@ import { ClaudeAgent } from './agents/claude.js'
 import { CodexAgent } from './agents/codex.js'
 import { TelegramPlatform } from './platforms/telegram.js'
 import { FeishuPlatform } from './platforms/feishu.js'
+import { WeixinPlatform } from './platforms/weixin/index.js'
 import { logger, initLogger } from './utils/logger.js'
 import type { Agent, Platform } from './core/types.js'
 
@@ -62,6 +63,13 @@ export default async function main() {
     const feishu = new FeishuPlatform(config.platforms.feishu)
     platforms.set('feishu', feishu)
     logger.info('Feishu platform initialized')
+  }
+
+  // 微信（个人，ilink bot）平台
+  if (config.platforms.weixin?.enabled !== false && config.platforms.weixin?.token) {
+    const weixin = new WeixinPlatform(config.platforms.weixin)
+    platforms.set('weixin', weixin)
+    logger.info('Weixin platform initialized')
   }
 
   if (platforms.size === 0) {

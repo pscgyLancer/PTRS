@@ -142,6 +142,9 @@ export interface StreamingController {
 /** Platform 接口 */
 export interface Platform {
   readonly name: string
+  /** 平台是否支持流式更新（编辑同一条消息或服务端流式控制器）。
+   *  false 表示该平台只能"一发即定"，engine 会跳过中间增量、仅在 done 时发一条完整消息。默认视为 true。 */
+  readonly supportsStreaming?: boolean
   start(handler: MessageHandler): Promise<void>
   /** 发送消息，返回 messageId */
   send(chatId: string, text: string, options?: SendOptions): Promise<string>
@@ -210,6 +213,24 @@ export interface TelegramConfig extends PlatformConfigBase {
 export interface FeishuConfig extends PlatformConfigBase {
   appId: string
   appSecret: string
+}
+
+/** 个人微信（ilink bot）配置 */
+export interface WeixinConfig extends PlatformConfigBase {
+  /** ilink bot Bearer token（必填） */
+  token: string
+  /** ilink API base URL，默认 https://ilinkai.weixin.qq.com */
+  baseUrl?: string
+  /** CDN base URL，默认 https://novac2c.cdn.weixin.qq.com/c2c */
+  cdnBaseUrl?: string
+  /** 路由 tag（可选） */
+  routeTag?: string
+  /** 账号标签（用于状态目录隔离），默认 default */
+  accountId?: string
+  /** 长轮询超时（毫秒），默认 35000 */
+  longPollTimeoutMs?: number
+  /** HTTP 代理（仅 ilink API 使用，CDN 始终直连） */
+  proxy?: string
 }
 
 /** 项目配置 */
@@ -323,6 +344,7 @@ export interface AppConfig {
   platforms: {
     telegram?: TelegramConfig
     feishu?: FeishuConfig
+    weixin?: WeixinConfig
   }
   projects: ProjectConfig[]
   /** UI 配置（流式输出/footer/thinking，飞书与 Telegram 统一） */

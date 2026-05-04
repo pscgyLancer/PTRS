@@ -79,6 +79,22 @@
       "appId": "${FEISHU_APP_ID}",
       "appSecret": "${FEISHU_APP_SECRET}",
       "allowedUsers": []
+    },
+
+    // 个人微信（ilink bot 协议）
+    // 需自备 ilink bot 服务并取得 Bearer token；详见 reference/cc-connect/cc-connect/platform/weixin
+    "weixin": {
+      "enabled": false,
+      "token": "${WEIXIN_TOKEN}",
+      // ilink API 地址（默认 https://ilinkai.weixin.qq.com）
+      // "baseUrl": "https://ilinkai.weixin.qq.com",
+      // CDN 地址（默认 https://novac2c.cdn.weixin.qq.com/c2c）
+      // "cdnBaseUrl": "https://novac2c.cdn.weixin.qq.com/c2c",
+      // "routeTag": "",
+      // "accountId": "default",
+      // "longPollTimeoutMs": 35000,
+      // "proxy": "http://127.0.0.1:7890",  // 仅 ilink API 走代理；CDN 始终直连
+      "allowedUsers": []  // 留空允许所有用户；填 ilink user_id 白名单
     }
   },
 

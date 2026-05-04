@@ -467,7 +467,7 @@ function validatePlatformConfig(config: AppConfig): string[] {
   )
 
   if (enabledPlatforms.length === 0) {
-    issues.push('没有启用任何平台 (platforms.telegram.enabled 或 platforms.feishu.enabled)')
+    issues.push('没有启用任何平台 (platforms.telegram.enabled / platforms.feishu.enabled / platforms.weixin.enabled)')
   }
 
   // 验证 Telegram 配置
@@ -489,6 +489,14 @@ function validatePlatformConfig(config: AppConfig): string[] {
     }
   }
 
+  // 验证微信（个人）配置
+  if (platforms?.weixin?.enabled) {
+    const wx = platforms.weixin
+    if (!wx.token || wx.token === '${WEIXIN_TOKEN}' || wx.token.trim() === '') {
+      issues.push('微信平台已启用但未配置 token (platforms.weixin.token)')
+    }
+  }
+
   return issues
 }
 
@@ -507,8 +515,8 @@ function validateProjectConfig(config: AppConfig): string[] {
 
     if (!project.platform) {
       issues.push(`项目[${i}] 未指定平台 (platform)`)
-    } else if (!['telegram', 'feishu'].includes(project.platform)) {
-      issues.push(`项目[${i}] 平台 "${project.platform}" 无效，必须是 telegram 或 feishu`)
+    } else if (!['telegram', 'feishu', 'weixin'].includes(project.platform)) {
+      issues.push(`项目[${i}] 平台 "${project.platform}" 无效，必须是 telegram、feishu 或 weixin`)
     } else {
       // 检查项目引用的平台是否已启用
       const platformConfig = platforms?.[project.platform as keyof typeof platforms]
