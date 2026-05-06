@@ -6,7 +6,7 @@ import { fileURLToPath } from 'url'
 import { isAbsolute, resolve, join } from 'path'
 import { homedir } from 'os'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'http'
-import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, PermissionResult, StreamingController, DirCardData, StatusCardData, SessionListCardData, SkillsCardData, McpCardData, AgentEvent, McpServerConfig, UIConfig, ThinkingConfig, PlatformUIOverride } from './types.js'
+import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, PermissionResult, StreamingController, DirCardData, StatusCardData, SessionListCardData, SkillsCardData, McpCardData, AgentEvent, McpServerConfig, UIConfig, ThinkingConfig, PlatformUIOverride, Attachment } from './types.js'
 import { SessionManager } from './session.js'
 import { parseCommand, getHelpText, isPublicCommand } from './command.js'
 import { loadConfig } from '../config/index.js'
@@ -155,6 +155,23 @@ export class Engine {
   private disabledMcpServers = new Set<string>()
   /** 解析后的 UI 配置（流式/footer/thinking） */
   private uiConfig: ResolvedUI
+  /**
+   * 入站消息聚合策略：等文字到达才 flush。
+   *
+   * 解决"图文必须分开发"导致多图丢失的问题：
+   * - 收到附件（无文字）：进 buffer，不派发，等用户的文字描述
+   * - 收到文字：合并所有累积附件 + 当前文字 → 一次性派发
+   * - 纯文字（buffer 空）：直接派发，零延迟
+   * - 兜底：附件在 buffer 中驻留超过 TAIL_MS 自动 flush（防止只发图不发文字时内存泄漏）
+   */
+  private static readonly INCOMING_MERGE_TAIL_MS = 5 * 60 * 1000
+  /** 入站消息缓冲区：key = `${platform}:${chatId}:${userId}` */
+  private incomingBuffers = new Map<string, {
+    firstMsg: PlatformMessage
+    texts: string[]
+    attachments: Attachment[]
+    timer?: ReturnType<typeof setTimeout>
+  }>()
   /** 每个平台的有效 thinking 配置（global + 平台 override 合并后的结果） */
   private platformThinking = new Map<string, ResolvedThinking>()
   /** Claude 默认模型列表（配置未指定时的回退） */
@@ -549,6 +566,100 @@ export class Engine {
         pending.resolve({ behavior: 'deny', message: 'Unknown action' })
     }
     return true
+  }
+
+  /**
+   * 平台层入口：聚合短时间内连续到达的图片/文字，再交给 handleMessage。
+   *
+   * 背景：
+   * - 微信：图片与文字必须分两条发送
+   * - Telegram / 飞书：多张图片以独立消息推送，caption 只在第一张
+   * 旧逻辑下第一张图先抢占 activeChats 锁，后续图片/文字被
+   * "当前有对话正在进行" 拒绝 → 用户感觉"只识别第一张图"。
+   *
+   * 现在按 (platform, chatId, userId) 维度做 debounce 聚合：
+   * 每条新消息到达就重置定时器，安静 INCOMING_MERGE_WINDOW_MS 后
+   * 把累积的 attachments + 拼接的文本作为一条消息派发。
+   *
+   * 命令 / 卡片回调 走即时通道，不进入聚合。
+   */
+  async enqueueIncoming(msg: PlatformMessage): Promise<void> {
+    if (this.isInstantInbound(msg)) {
+      await this.handleMessage(msg)
+      return
+    }
+
+    const key = `${msg.platform}:${msg.chatId}:${msg.userId}`
+    const hasText = !!(msg.content && msg.content.trim())
+    const hasAtt = !!(msg.attachments && msg.attachments.length)
+
+    let buf = this.incomingBuffers.get(key)
+
+    // 快路径：纯文字 & buffer 空 → 零延迟直接派发
+    if (!buf && hasText && !hasAtt) {
+      await this.handleMessage(msg)
+      return
+    }
+
+    if (!buf) {
+      buf = { firstMsg: msg, texts: [], attachments: [] }
+      this.incomingBuffers.set(key, buf)
+    }
+
+    if (hasAtt) buf.attachments.push(...(msg.attachments || []))
+    if (hasText) buf.texts.push(msg.content.trim())
+
+    // 清掉旧的兜底定时器（任何路径都要重置）
+    if (buf.timer) {
+      clearTimeout(buf.timer)
+      buf.timer = undefined
+    }
+
+    if (hasText) {
+      // 看到文字 → 立即 flush（合并此前累积的所有附件 + 当前文字）
+      void this.flushIncoming(key)
+    } else {
+      // 仍只有附件 → 不派发，启动兜底定时器防止 buffer 永远不释放
+      buf.timer = setTimeout(() => { void this.flushIncoming(key) }, Engine.INCOMING_MERGE_TAIL_MS)
+      logger.info('Buffered incoming attachment, waiting for text', {
+        platform: msg.platform,
+        chatId: msg.chatId,
+        attachments: buf.attachments.length,
+      })
+    }
+  }
+
+  /** 命令 / 卡片回调等需要立即处理、不应被聚合的消息 */
+  private isInstantInbound(msg: PlatformMessage): boolean {
+    if (msg.isCallback) return true
+    const c = (msg.content || '').trimStart()
+    if (c.startsWith('[callback]') || c.startsWith('[card-act]') || c.startsWith('[card-nav]')) return true
+    // 以 / 开头一律即时（命令 / skill / mcp 快捷调用），避免给命令引入 1.5s 延迟
+    if (c.startsWith('/')) return true
+    return false
+  }
+
+  /** 冲刷指定 chat 的入站缓冲，合并后派发到 handleMessage */
+  private async flushIncoming(key: string): Promise<void> {
+    const buf = this.incomingBuffers.get(key)
+    if (!buf) return
+    this.incomingBuffers.delete(key)
+    if (buf.timer) clearTimeout(buf.timer)
+
+    const merged: PlatformMessage = {
+      ...buf.firstMsg,
+      content: buf.texts.join('\n'),
+      attachments: buf.attachments.length ? buf.attachments : undefined,
+    }
+
+    logger.info('Merged incoming messages', {
+      platform: merged.platform,
+      chatId: merged.chatId,
+      texts: buf.texts.length,
+      attachments: buf.attachments.length,
+    })
+
+    await this.handleMessage(merged)
   }
 
   /** 处理平台消息 */
@@ -3577,6 +3688,11 @@ export class Engine {
 
   /** 关闭 API Server 并清理端口文件 */
   shutdown(): void {
+    // 清理入站聚合定时器
+    for (const buf of this.incomingBuffers.values()) {
+      clearTimeout(buf.timer)
+    }
+    this.incomingBuffers.clear()
     if (this.apiServer) {
       this.apiServer.close()
       const portFile = join(this.ptrsDir, 'api.port')

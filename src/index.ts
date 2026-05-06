@@ -118,7 +118,9 @@ export default async function main() {
     logger.info('Starting platform', { name })
     startPromises.push(
       platform.start(async (msg) => {
-        await engine.handleMessage(msg)
+        // 走入站聚合层：等待短窗口内连续到达的图片/文字合并为一条消息，
+        // 解决"图文必须分开发"导致的多张图片只识别第一张的问题
+        await engine.enqueueIncoming(msg)
       })
     )
   }

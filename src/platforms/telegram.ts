@@ -491,6 +491,17 @@ export class TelegramPlatform implements Platform {
   private handler?: MessageHandler
   /** 已发送过 menuKeyboard 的 chatId 集合 */
   private menuSentChats = new Set<string>()
+  /**
+   * 媒体组（相册）聚合缓冲区：key = media_group_id
+   * TG 把同一相册的多张图作为独立 update 推送，每张含相同 media_group_id；
+   * 这里在 800ms 安静窗口内累积，再合并为单条 PlatformMessage 派发，
+   * 避免下游"第一张抢锁、后续被拒"的问题。
+   */
+  private mediaGroups = new Map<string, {
+    msg: PlatformMessage
+    timer: ReturnType<typeof setTimeout>
+  }>()
+  private static readonly MEDIA_GROUP_WINDOW_MS = 800
 
   /** 解析复合 chatId（chatId 或 chatId:threadId） */
   private parseChatId(chatId: string): { chatId: string; threadId?: number } {
@@ -499,6 +510,46 @@ export class TelegramPlatform implements Platform {
       return { chatId: chatId.slice(0, idx), threadId: Number(chatId.slice(idx + 1)) }
     }
     return { chatId }
+  }
+
+  /**
+   * 累积同一 media_group_id 的多个媒体消息，安静期到再合并派发。
+   * 第一条消息建立 buffer（保留 caption / messageId / chatId），后续消息只追加 attachments，
+   * 同时把 caption 拼到 content 末尾（TG 通常只在第一张挂 caption，但用户也可能逐张写）。
+   */
+  private bufferMediaGroup(groupId: string, msg: PlatformMessage): void {
+    const existing = this.mediaGroups.get(groupId)
+    if (!existing) {
+      const timer = setTimeout(() => this.flushMediaGroup(groupId), TelegramPlatform.MEDIA_GROUP_WINDOW_MS)
+      this.mediaGroups.set(groupId, { msg: { ...msg }, timer })
+      return
+    }
+    clearTimeout(existing.timer)
+    if (msg.attachments?.length) {
+      existing.msg.attachments = [...(existing.msg.attachments || []), ...msg.attachments]
+    }
+    if (msg.content && msg.content.trim() && msg.content !== existing.msg.content) {
+      existing.msg.content = existing.msg.content
+        ? `${existing.msg.content}\n${msg.content}`
+        : msg.content
+    }
+    existing.timer = setTimeout(() => this.flushMediaGroup(groupId), TelegramPlatform.MEDIA_GROUP_WINDOW_MS)
+  }
+
+  /** 派发已聚合的媒体组消息 */
+  private flushMediaGroup(groupId: string): void {
+    const buf = this.mediaGroups.get(groupId)
+    if (!buf) return
+    this.mediaGroups.delete(groupId)
+    if (!this.handler) return
+    logger.info('Telegram media group flushed', {
+      groupId,
+      attachments: buf.msg.attachments?.length || 0,
+      hasCaption: !!buf.msg.content,
+    })
+    this.handler(buf.msg).catch((error) => {
+      logger.error('Error in media group handler', { error: String(error) })
+    })
   }
 
   constructor(config: TelegramConfig) {
@@ -584,24 +635,30 @@ export class TelegramPlatform implements Platform {
         const age = Date.now() - msg.date * 1000
         if (age > 60000) return
 
-        logger.info('Photo received', { chatId: msg.chat.id, user: msg.from?.username || msg.from?.id })
+        logger.info('Photo received', { chatId: msg.chat.id, user: msg.from?.username || msg.from?.id, mediaGroupId: msg.media_group_id })
 
         // 取最大尺寸的图片
         const photo = msg.photo[msg.photo.length - 1]
         const attachment = await this.downloadFile(photo.file_id, 'photo.jpg', 'image/jpeg')
         if (!attachment) return
 
+        const composedChatId = msg.message_thread_id !== undefined
+          ? `${msg.chat.id}:${msg.message_thread_id}`
+          : String(msg.chat.id)
+
         const platformMsg: PlatformMessage = {
           platform: this.name,
-          chatId: String(msg.chat.id),
+          chatId: composedChatId,
           userId: String(msg.from?.id || ''),
           content: msg.caption || '',
           messageId: String(msg.message_id),
           attachments: [attachment],
         }
 
-        if (msg.message_thread_id !== undefined) {
-          platformMsg.chatId = `${msg.chat.id}:${msg.message_thread_id}`
+        // 媒体组（相册）聚合：同一 media_group_id 的多张图合并为一条
+        if (msg.media_group_id) {
+          this.bufferMediaGroup(msg.media_group_id, platformMsg)
+          return
         }
 
         this.handler(platformMsg).catch((error) => {
@@ -634,17 +691,23 @@ export class TelegramPlatform implements Platform {
         if (!attachment) return
         if (isImage) attachment.type = 'image'
 
+        const composedChatId = msg.message_thread_id !== undefined
+          ? `${msg.chat.id}:${msg.message_thread_id}`
+          : String(msg.chat.id)
+
         const platformMsg: PlatformMessage = {
           platform: this.name,
-          chatId: String(msg.chat.id),
+          chatId: composedChatId,
           userId: String(msg.from?.id || ''),
           content: msg.caption || '',
           messageId: String(msg.message_id),
           attachments: [attachment],
         }
 
-        if (msg.message_thread_id !== undefined) {
-          platformMsg.chatId = `${msg.chat.id}:${msg.message_thread_id}`
+        // 媒体组（多文件）聚合
+        if (msg.media_group_id) {
+          this.bufferMediaGroup(msg.media_group_id, platformMsg)
+          return
         }
 
         this.handler(platformMsg).catch((error) => {
