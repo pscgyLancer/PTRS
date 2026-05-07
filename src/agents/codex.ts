@@ -152,7 +152,6 @@ export class CodexAgent implements Agent {
 
     let result = ''
     let threadId = sessionId || ''
-    let pendingMsgs: string[] = []
     let inputTokens = 0
     let outputTokens = 0
     let eventCount = 0
@@ -160,19 +159,22 @@ export class CodexAgent implements Agent {
     let toolUseCount = 0
     let toolResultCount = 0
 
-    const flushPendingAsThinking = () => {
-      for (const text of pendingMsgs) {
-        onEvent({ type: 'thinking', content: text })
-      }
-      pendingMsgs = []
-    }
+    // item.id → 已发送的累积文本（用于从 item.updated 计算 delta，实现真正的流式输出）
+    const itemTextSent = new Map<string, string>()
 
-    const flushPendingAsText = () => {
-      for (const text of pendingMsgs) {
-        result += text
-        onEvent({ type: 'text', content: text })
-      }
-      pendingMsgs = []
+    /** 发送 reasoning/agent_message 的增量（基于 prev 比较），返回是否有 delta */
+    const emitItemDelta = (
+      item: { id: string; type: string; text?: string },
+      kind: 'thinking' | 'text',
+    ): boolean => {
+      if (!item.text) return false
+      const prev = itemTextSent.get(item.id) || ''
+      if (item.text.length <= prev.length) return false
+      const delta = item.text.slice(prev.length)
+      itemTextSent.set(item.id, item.text)
+      if (kind === 'text') result += delta
+      onEvent({ type: kind, content: delta })
+      return true
     }
 
     try {
@@ -191,7 +193,6 @@ export class CodexAgent implements Agent {
           }
 
           case 'turn.started': {
-            pendingMsgs = []
             logger.debug('Codex turn started', { threadId: threadId || sessionId || '(pending)' })
             break
           }
@@ -200,15 +201,12 @@ export class CodexAgent implements Agent {
             const item = event.item
             const itemType = item.type
 
-            // agent_message / reasoning 不触发 flush
+            // agent_message / reasoning 由 item.updated/completed 处理（流式增量）
             if (itemType === 'agent_message' || itemType === 'reasoning') break
-
-            // 非消息 item = tool use，先 flush pending 为 thinking
-            flushPendingAsThinking()
 
             if (itemType === 'command_execution') {
               toolUseCount++
-              logger.info('Codex tool started', {
+              logger.debug('Codex tool started', {
                 threadId: threadId || sessionId || '(pending)',
                 toolName: 'Bash',
                 itemType,
@@ -220,7 +218,7 @@ export class CodexAgent implements Agent {
               const toolName = `${item.server}:${item.tool}`
               const argText = safeJsonStringify(item.arguments)
               toolUseCount++
-              logger.info('Codex tool started', {
+              logger.debug('Codex tool started', {
                 threadId: threadId || sessionId || '(pending)',
                 toolName,
                 itemType,
@@ -231,7 +229,7 @@ export class CodexAgent implements Agent {
             } else if (itemType === 'file_change') {
               const desc = item.changes.map(c => `${c.kind} ${c.path}`).join(', ')
               toolUseCount++
-              logger.info('Codex tool started', {
+              logger.debug('Codex tool started', {
                 threadId: threadId || sessionId || '(pending)',
                 toolName: 'Patch',
                 itemType,
@@ -241,7 +239,7 @@ export class CodexAgent implements Agent {
               onEvent({ type: 'tool_use', toolName: 'Patch', toolInput: desc })
             } else if (itemType === 'web_search') {
               toolUseCount++
-              logger.info('Codex tool started', {
+              logger.debug('Codex tool started', {
                 threadId: threadId || sessionId || '(pending)',
                 toolName: 'WebSearch',
                 itemType,
@@ -253,28 +251,37 @@ export class CodexAgent implements Agent {
             break
           }
 
+          case 'item.updated': {
+            // 流式增量更新：reasoning 和 agent_message 在生成过程中持续触发此事件
+            const item = event.item
+            if (item.type === 'reasoning') {
+              emitItemDelta(item, 'thinking')
+            } else if (item.type === 'agent_message') {
+              emitItemDelta(item, 'text')
+            }
+            break
+          }
+
           case 'item.completed': {
             const item = event.item
 
             switch (item.type) {
               case 'reasoning': {
-                if (item.text) {
-                  onEvent({ type: 'thinking', content: item.text })
-                }
+                // 兜底：如果 item.updated 漏发了部分增量，这里补全
+                emitItemDelta(item, 'thinking')
                 break
               }
 
               case 'agent_message': {
-                if (item.text) {
-                  pendingMsgs.push(item.text)
-                }
+                // 兜底：发送最后剩余的 delta（可能 SDK 不发 item.updated）
+                emitItemDelta(item, 'text')
                 break
               }
 
               case 'command_execution': {
                 const output = item.aggregated_output.trim()
                 toolResultCount++
-                logger.info('Codex tool completed', {
+                logger.debug('Codex tool completed', {
                   threadId: threadId || sessionId || '(pending)',
                   toolName: 'Bash',
                   status: item.status,
@@ -292,7 +299,7 @@ export class CodexAgent implements Agent {
               case 'mcp_tool_call': {
                 const resultText = item.error?.message || safeJsonStringify(item.result) || ''
                 toolResultCount++
-                logger.info('Codex tool completed', {
+                logger.debug('Codex tool completed', {
                   threadId: threadId || sessionId || '(pending)',
                   toolName: `${item.server}:${item.tool}`,
                   status: item.error ? 'error' : 'ok',
@@ -310,7 +317,7 @@ export class CodexAgent implements Agent {
               case 'file_change': {
                 const desc = item.changes.map(c => `${c.kind} ${c.path}`).join('\n')
                 toolResultCount++
-                logger.info('Codex tool completed', {
+                logger.debug('Codex tool completed', {
                   threadId: threadId || sessionId || '(pending)',
                   toolName: 'Patch',
                   status: item.status,
@@ -327,7 +334,7 @@ export class CodexAgent implements Agent {
 
               case 'web_search': {
                 toolResultCount++
-                logger.info('Codex tool completed', {
+                logger.debug('Codex tool completed', {
                   threadId: threadId || sessionId || '(pending)',
                   toolName: 'WebSearch',
                   outputPreview: compactForLog(item.query),
@@ -353,7 +360,7 @@ export class CodexAgent implements Agent {
           }
 
           case 'turn.completed': {
-            flushPendingAsText()
+            // 注意：text 已通过 item.updated/completed 增量发送，这里不再重发
             inputTokens = event.usage?.input_tokens || 0
             outputTokens = event.usage?.output_tokens || 0
             logger.info('Codex turn completed', {

@@ -4,12 +4,13 @@ import { query, listSessions as sdkListSessions } from '@anthropic-ai/claude-age
 import { writeFileSync, mkdirSync, existsSync } from 'fs'
 import { join } from 'path'
 import { homedir } from 'os'
-import type { Agent, AgentEvent, AgentConfig, AgentSessionInfo, Attachment, PermissionHandler, PermissionMode, McpServerConfig } from '../core/types.js'
+import type { Agent, AgentEvent, AgentConfig, AgentSessionInfo, Attachment, PermissionHandler, PermissionMode, McpServerConfig, ClaudeThinkingConfig } from '../core/types.js'
 import { logger } from '../utils/logger.js'
 
 /** Claude Agent 配置 */
 export interface ClaudeAgentOptions extends AgentConfig {
   cwd?: string
+  thinking?: ClaudeThinkingConfig
 }
 
 /** Claude Agent */
@@ -28,13 +29,24 @@ export class ClaudeAgent implements Agent {
       systemPrompt: config.systemPrompt || { type: 'preset', preset: 'claude_code' },
       settingSources: config.settingSources || ['project'],
       cwd: config.cwd || process.cwd(),
+      thinking: config.thinking || { mode: 'adaptive' },
       ...config,
     }
     logger.info('Claude Agent initialized', {
       model: this.config.model,
       mode: this.config.permissions?.defaultMode,
       cwd: this.config.cwd,
+      thinkingMode: this.config.thinking?.mode || 'adaptive',
     })
+  }
+
+  /** 解析 thinking 配置为 SDK ThinkingConfig 形式 */
+  private resolveThinking(): { type: 'adaptive' } | { type: 'enabled'; budgetTokens: number } | { type: 'disabled' } {
+    const cfg = this.config.thinking
+    if (!cfg || cfg.mode === 'adaptive') return { type: 'adaptive' }
+    if (cfg.mode === 'disabled') return { type: 'disabled' }
+    // enabled
+    return { type: 'enabled', budgetTokens: cfg.budgetTokens ?? 8000 }
   }
 
   /** 执行对话 */
@@ -80,6 +92,13 @@ export class ClaudeAgent implements Agent {
           systemPrompt: this.config.systemPrompt,
           settingSources: this.config.settingSources,
           resume: sessionId || undefined,
+          // 思考配置（adaptive / enabled+budget / disabled，由 ~/.ptrs/config 的 claude.thinking 决定）。
+          // adaptive 模式下简单问题模型可能不思考；要稳定看到折叠面板可设为
+          // claude.thinking = { mode: "enabled", budgetTokens: 8000 }
+          thinking: this.resolveThinking(),
+          // 启用流式增量事件：以 content_block_delta（thinking_delta / text_delta）的形式
+          // 实时下发推理和文本，IM 卡片才能逐字流式刷新
+          includePartialMessages: true,
           // 传递 MCP 服务器配置
           mcpServers: this.mcpServers || this.config.mcpServers,
           // 传递 settings 以跳过危险模式权限提示对话框（bypassPermissions 模式需要）
@@ -103,7 +122,7 @@ export class ClaudeAgent implements Agent {
           // 始终启用权限回调，用于处理特殊情况（如 .claude/skills/ 目录）
           canUseTool: handler
             ? async (toolName, input, opts) => {
-                logger.info('canUseTool called', { toolName, isBypass })
+                logger.debug('canUseTool called', { toolName, isBypass })
                 const requestId = `perm-${Date.now()}-${++this.requestCounter}`
                 return handler(toolName, input, {
                   title: opts.title,
@@ -117,6 +136,9 @@ export class ClaudeAgent implements Agent {
 
       // 流式处理消息，带超时
       let lastActivity = Date.now()
+      // 当 includePartialMessages=true 时，stream_event 已经把 thinking/text 增量发出，
+      // assistant 消息再次提取会导致重复累积，因此用此标记避免双发。
+      let streamDeltaSeen = false
       for await (const msg of q) {
         lastActivity = Date.now()
         logger.debug('SDK message', { msg: JSON.stringify(msg) })
@@ -141,6 +163,40 @@ export class ClaudeAgent implements Agent {
             }
             break
 
+          case 'stream_event': {
+            // 增量事件：thinking_delta / text_delta 实时流出
+            const evt = (msg as unknown as { event?: Record<string, unknown> }).event
+            if (!evt) break
+
+            // 模型开了 thinking 块但部分模型/网关只返回 signature，没有 thinking_delta。
+            // 这里在 thinking 块开始时就发一个空的 thinking 事件，engine 据此渲染折叠面板和计时。
+            if (evt.type === 'content_block_start') {
+              const cb = evt.content_block as { type?: string } | undefined
+              if (cb?.type === 'thinking') {
+                streamDeltaSeen = true
+                onEvent({ type: 'thinking', content: '' })
+              }
+            } else if (evt.type === 'content_block_delta') {
+              const delta = evt.delta as { type?: string; text?: string; thinking?: string } | undefined
+              if (delta?.type === 'thinking_delta' && delta.thinking) {
+                streamDeltaSeen = true
+                accumulatedThinking += delta.thinking
+                onEvent({ type: 'thinking', content: delta.thinking })
+              } else if (delta?.type === 'text_delta' && delta.text) {
+                streamDeltaSeen = true
+                result += delta.text
+                onEvent({ type: 'text', content: delta.text })
+              }
+              // signature_delta：仅证明模型思考过（加密签名），不含明文。
+              // 我们不发 thinking 事件（已在 content_block_start 通知过），但保留 streamDeltaSeen
+              // 阻止 assistant 兜底重复处理 thinking 块
+              else if (delta?.type === 'signature_delta') {
+                streamDeltaSeen = true
+              }
+            }
+            break
+          }
+
           case 'user':
             // 用户消息（包含 tool_result）
             if (msg.message?.content) {
@@ -161,16 +217,24 @@ export class ClaudeAgent implements Agent {
             break
 
           case 'assistant':
-            // 助手消息
+            // 助手消息：仅提取 tool_use / tool_result（增量 JSON 不可解析，需用完整消息）。
+            // thinking/text 已通过 stream_event 增量下发，不在这里再提取以避免重复。
             if (msg.message?.content) {
               const content = msg.message.content
 
-              // 提取 thinking 内容并立即发送
-              const thinkingText = this.extractThinking(content)
-              if (thinkingText) {
-                // 立即发送 thinking 事件（每次只发送新增部分，engine.ts 会追加）
-                onEvent({ type: 'thinking', content: thinkingText })
-                accumulatedThinking += (accumulatedThinking ? '\n\n' : '') + thinkingText
+              // 兜底：如果没有看到 stream_event delta（例如 SDK 关闭了 partial），
+              // 退回到从完整消息中提取 thinking/text 一次性发出
+              if (!streamDeltaSeen) {
+                const thinkingText = this.extractThinking(content)
+                if (thinkingText) {
+                  onEvent({ type: 'thinking', content: thinkingText })
+                  accumulatedThinking += (accumulatedThinking ? '\n\n' : '') + thinkingText
+                }
+                const text = this.extractText(content)
+                if (text) {
+                  result += text
+                  onEvent({ type: 'text', content: text })
+                }
               }
 
               // 提取 tool_use 内容并发送事件
@@ -191,13 +255,6 @@ export class ClaudeAgent implements Agent {
                   toolName: toolResult.name,
                   toolResult: toolResult.result,
                 })
-              }
-
-              // 提取 text 内容
-              const text = this.extractText(content)
-              if (text) {
-                result += text
-                onEvent({ type: 'text', content: text })
               }
             }
             break

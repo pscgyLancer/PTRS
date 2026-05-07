@@ -45,6 +45,7 @@ const helpGroups: HelpCardGroup[] = [
     title: '工具',
     items: [
       { command: '/skills', desc: '列出可用技能', action: 'nav:/skills' },
+      { command: '/loop', desc: '循环执行命令 (例: /loop 5m /git-push)', action: 'act:/loop' },
     ],
   },
   {
@@ -52,115 +53,72 @@ const helpGroups: HelpCardGroup[] = [
     title: '系统',
     items: [
       { command: '/status', desc: '查看当前状态', action: 'nav:/status' },
+      { command: '/reload', desc: '重新加载配置', action: 'act:/reload' },
+      { command: '/restart', desc: '重新编译并重启', action: 'act:/restart' },
     ],
   },
 ]
 
-const defaultGroupKey = 'session'
-
-/** 构建飞书帮助卡片对象（用于回调响应） */
-function buildHelpCardMap(groupKey: string = defaultGroupKey, sessionKey?: string): Record<string, unknown> {
-  const normalizedKey = groupKey.toLowerCase().trim()
-  const currentGroup = helpGroups.find(g => g.key === normalizedKey) || helpGroups[0]
-
+/** 构建飞书帮助卡片对象（扁平版：所有分组一次性展示，无切换按钮） */
+function buildHelpCardMap(_groupKey?: string, sessionKey?: string): Record<string, unknown> {
   const elements: Record<string, unknown>[] = []
 
-  // 1. 构建分组标签按钮行（每行最多 2 个，强制左右布局）
-  for (let i = 0; i < helpGroups.length; i += 2) {
-    const tabColumns = []
-    for (let j = i; j < Math.min(i + 2, helpGroups.length); j++) {
-      const group = helpGroups[j]
-      const isActive = group.key === currentGroup.key
-      tabColumns.push({
-        tag: 'column',
-        width: 'weighted',
-        weight: 1,
-        vertical_align: 'center',
-        horizontal_align: 'center',
-        elements: [
+  helpGroups.forEach((group, idx) => {
+    // 分组小标题
+    elements.push({
+      tag: 'markdown',
+      content: `**${group.title}**`,
+    })
+
+    // 该分组下的命令行（左文字右执行按钮）
+    for (const item of group.items) {
+      elements.push({
+        tag: 'column_set',
+        flex_mode: 'none',
+        columns: [
           {
-            tag: 'button',
-            text: { tag: 'plain_text', content: group.title },
-            type: isActive ? 'primary' : 'default',
-            value: {
-              action: `nav:/help ${group.key}`,
-              ...(sessionKey ? { session_key: sessionKey } : {}),
-            },
+            tag: 'column',
+            width: 'weighted',
+            weight: 5,
+            vertical_align: 'center',
+            elements: [
+              {
+                tag: 'markdown',
+                content: `\`${item.command}\`  ${item.desc}`,
+              },
+            ],
+          },
+          {
+            tag: 'column',
+            width: 'auto',
+            vertical_align: 'center',
+            elements: [
+              {
+                tag: 'button',
+                text: { tag: 'plain_text', content: '执行' },
+                type: 'primary',
+                value: {
+                  action: item.action,
+                  ...(sessionKey ? { session_key: sessionKey } : {}),
+                },
+              },
+            ],
           },
         ],
       })
     }
-    // 如果这一行只有一个按钮，添加一个空占位列实现左右布局
-    if (tabColumns.length === 1) {
-      tabColumns.push({
-        tag: 'column',
-        width: 'weighted',
-        weight: 1,
-        vertical_align: 'center',
-        horizontal_align: 'center',
-        elements: [], // 空元素占位
-      })
+
+    // 分组之间加一条分隔线（最后一组不加）
+    if (idx < helpGroups.length - 1) {
+      elements.push({ tag: 'hr' })
     }
-    // 使用 flex_mode: 'bisect' 实现左右布局
-    elements.push({
-      tag: 'column_set',
-      flex_mode: 'bisect',
-      columns: tabColumns,
-    })
-  }
-
-  // 2. 添加分隔线
-  elements.push({ tag: 'hr' })
-
-  // 3. 构建命令列表（使用 column_set 实现左文字右按钮布局）
-  for (const item of currentGroup.items) {
-    elements.push({
-      tag: 'column_set',
-      flex_mode: 'none',
-      columns: [
-        {
-          tag: 'column',
-          width: 'weighted',
-          weight: 5,
-          vertical_align: 'center',
-          elements: [
-            {
-              tag: 'markdown',
-              content: `**${item.command}**  ${item.desc}`,
-            },
-          ],
-        },
-        {
-          tag: 'column',
-          width: 'auto',
-          vertical_align: 'center',
-          elements: [
-            {
-              tag: 'button',
-              text: { tag: 'plain_text', content: '▶ 执行' },
-              type: 'primary',
-              value: {
-                action: item.action,
-                ...(sessionKey ? { session_key: sessionKey } : {}),
-              },
-            },
-          ],
-        },
-      ],
-    })
-  }
-
-  // 4. 添加提示
-  elements.push({
-    tag: 'markdown',
-    content: '> 💡 提示：点击按钮执行操作，切换标签查看更多命令',
   })
 
   return {
     schema: '2.0',
     config: { wide_screen_mode: true },
     header: {
-      title: { tag: 'plain_text', content: '🤖 PTRS 帮助中心' },
+      title: { tag: 'plain_text', content: 'PTRS 帮助中心' },
       template: 'blue',
     },
     body: {
@@ -170,7 +128,7 @@ function buildHelpCardMap(groupKey: string = defaultGroupKey, sessionKey?: strin
 }
 
 /** 构建飞书帮助卡片 JSON（用于发送消息） */
-function buildHelpCard(groupKey: string = defaultGroupKey, sessionKey?: string): string {
+function buildHelpCard(groupKey?: string, sessionKey?: string): string {
   return JSON.stringify(buildHelpCardMap(groupKey, sessionKey))
 }
 
@@ -1578,13 +1536,22 @@ export class FeishuPlatform implements Platform {
   /** 发送消息（飞书统一使用卡片），返回 messageId */
   async send(chatId: string, text: string, options?: SendOptions): Promise<string> {
     const sessionKey = `feishu:${chatId}`
+    // 如果 text 已经是构建好的卡片 JSON（schema 2.0），直接透传，避免被再次包装成 markdown 元素
+    const trimmed = text.trimStart()
+    const isPrebuiltCard =
+      trimmed.startsWith('{') &&
+      (trimmed.includes('"schema"') || trimmed.includes('"body"')) &&
+      trimmed.includes('"elements"')
+    const content = isPrebuiltCard
+      ? text
+      : buildCard(text, options?.inlineKeyboard, sessionKey)
     try {
       const result = await this.client.im.message.create({
         params: { receive_id_type: 'chat_id' },
         data: {
           receive_id: chatId,
           msg_type: 'interactive',
-          content: buildCard(text, options?.inlineKeyboard, sessionKey),
+          content,
         },
       })
       return result.data?.message_id || ''

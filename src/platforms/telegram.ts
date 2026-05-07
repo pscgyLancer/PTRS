@@ -2,6 +2,7 @@
 
 import { Bot, Context, BotError, InlineKeyboard, Keyboard, InputFile } from 'grammy'
 import { HttpsProxyAgent } from 'https-proxy-agent'
+import { ProxyAgent } from 'undici'
 import type { Platform, PlatformMessage, MessageHandler, SendOptions, TelegramConfig, StreamingController, InlineKeyboardRow, Attachment } from '../core/types.js'
 import { logger } from '../utils/logger.js'
 
@@ -47,6 +48,7 @@ const helpMenuGroups: HelpMenuGroup[] = [
     items: [
       { command: '/skills', desc: '列出可用技能', action: 'act:/skills' },
       { command: '/mcp', desc: '管理 MCP 服务器', action: 'act:/mcp' },
+      { command: '/loop', desc: '循环执行命令 (例: /loop 5m /git-push)', action: 'act:/loop' },
     ],
   },
   {
@@ -54,11 +56,11 @@ const helpMenuGroups: HelpMenuGroup[] = [
     title: '📊 系统',
     items: [
       { command: '/status', desc: '查看当前状态', action: 'act:/status' },
+      { command: '/reload', desc: '重新加载配置', action: 'act:/reload' },
+      { command: '/restart', desc: '重新编译并重启', action: 'act:/restart' },
     ],
   },
 ]
-
-const defaultHelpGroupKey = 'session'
 
 /**
  * 底部快捷菜单定义（唯一数据源）
@@ -81,11 +83,14 @@ const menuCommands: { command: string; label: string; desc: string }[][] = [
   [
     { command: 'skills', label: '技能列表', desc: '技能列表' },
     { command: 'mcp', label: 'MCP', desc: '管理 MCP 服务器' },
+    { command: 'loop', label: '循环执行', desc: '循环执行命令 (例: /loop 5m /git-push)' },
     { command: 'status', label: '当前状态', desc: '当前状态' },
     { command: 'git_push', label: '提交推送', desc: '提交并推送变更' },
   ],
   [
     { command: 'clear', label: '清除会话', desc: '清除会话' },
+    { command: 'reload', label: '重载配置', desc: '重新加载配置' },
+    { command: 'restart', label: '重启进程', desc: '重新编译并重启进程' },
     { command: 'help', label: '帮助', desc: '帮助中心' },
   ],
 ]
@@ -122,6 +127,46 @@ const RETRY_CONFIG = {
   DELETE_RETRIES: 5,       // 删除消息重试次数（必须成功）
 } as const
 
+/** 检查 Markdown 实体是否全部闭合（针对 Telegram 旧版 Markdown） */
+function isMarkdownBalanced(text: string): boolean {
+  // 移除转义字符
+  const stripped = text.replace(/\\./g, '')
+  // 三反引号代码块必须成对
+  const triple = (stripped.match(/```/g) || []).length
+  if (triple % 2 !== 0) return false
+  // 移除完整代码块后再检查其他实体，避免代码块内字符干扰
+  const noBlock = stripped.replace(/```[\s\S]*?```/g, '')
+  if ((noBlock.match(/`/g) || []).length % 2 !== 0) return false
+  const noInline = noBlock.replace(/`[^`\n]*`/g, '')
+  if ((noInline.match(/\*/g) || []).length % 2 !== 0) return false
+  if ((noInline.match(/_/g) || []).length % 2 !== 0) return false
+  // 链接 [..](..) 的方括号成对
+  if ((noInline.match(/\[/g) || []).length !== (noInline.match(/\]/g) || []).length) return false
+  return true
+}
+
+/** 在 maxLen 之前寻找安全切分位置：换行优先、且 Markdown 实体已闭合 */
+function findSafeSplit(text: string, maxLen: number): number {
+  if (text.length <= maxLen) return text.length
+
+  // 候选切点：双换行 > 单换行 > 硬切
+  let pos = text.lastIndexOf('\n\n', maxLen)
+  if (pos < maxLen * 0.5) {
+    pos = text.lastIndexOf('\n', maxLen)
+    if (pos < maxLen * 0.5) pos = maxLen
+  }
+
+  // 若实体不平衡，继续向前回退到上一个换行
+  let guard = 0
+  while (pos > 0 && guard++ < 50 && !isMarkdownBalanced(text.slice(0, pos))) {
+    const prev = text.lastIndexOf('\n', pos - 1)
+    if (prev <= 0) break
+    pos = prev
+  }
+
+  return pos > 0 ? pos : maxLen
+}
+
 /** 带指数退避的重试函数 */
 async function withRetry<T>(
   fn: () => Promise<T>,
@@ -136,12 +181,17 @@ async function withRetry<T>(
     } catch (error) {
       lastError = error instanceof Error ? error : new Error(String(error))
       const errStr = lastError.message
-      
+
       // "not modified" 是正常情况（内容未变化），静默返回
       if (errStr.includes('not modified') || errStr.includes('Bad Request: message is not modified')) {
         return undefined as T
       }
-      
+
+      // Markdown/HTML 解析错误是确定性的，重试无意义，立刻抛出让上层降级
+      if (errStr.includes("can't parse entities")) {
+        throw lastError
+      }
+
       const isLastAttempt = attempt === maxRetries
 
       if (isLastAttempt) {
@@ -273,10 +323,13 @@ class TelegramStreamingController implements StreamingController {
     const lastMsgId = this.messageIds[this.messageIds.length - 1]
     if (!lastMsgId) return
 
-    // 如果文本太长，截断
+    // 如果文本太长，按 Markdown 安全位置截断
     let displayText = text
     if (displayText.length > TG_LIMITS.MAX_EDIT_LENGTH - 10) {
-      displayText = displayText.slice(0, TG_LIMITS.MAX_EDIT_LENGTH - 10) + '…'
+      const safeAt = this.parseMode
+        ? findSafeSplit(displayText, TG_LIMITS.MAX_EDIT_LENGTH - 10)
+        : TG_LIMITS.MAX_EDIT_LENGTH - 10
+      displayText = displayText.slice(0, safeAt) + '…'
     }
 
     try {
@@ -327,24 +380,29 @@ class TelegramStreamingController implements StreamingController {
     }
   }
 
-  /** 将文本分割成多个块 */
+  /** 将文本分割成多个块（Markdown 模式下避免切到实体内部） */
   private splitText(text: string): string[] {
     const chunks: string[] = []
     let remaining = text
+    const useMarkdownSafe = !!this.parseMode
 
     while (remaining.length > 0) {
-      let chunk = remaining.slice(0, TG_LIMITS.MAX_MESSAGE_LENGTH)
-
-      // 尝试在换行处分割
-      if (remaining.length > TG_LIMITS.MAX_MESSAGE_LENGTH) {
-        const lastNewline = chunk.lastIndexOf('\n')
-        if (lastNewline > TG_LIMITS.MAX_MESSAGE_LENGTH * 0.8) {
-          chunk = chunk.slice(0, lastNewline)
-        }
+      if (remaining.length <= TG_LIMITS.MAX_MESSAGE_LENGTH) {
+        chunks.push(remaining)
+        break
       }
 
-      chunks.push(chunk)
-      remaining = remaining.slice(chunk.length)
+      let cutAt: number
+      if (useMarkdownSafe) {
+        cutAt = findSafeSplit(remaining, TG_LIMITS.MAX_MESSAGE_LENGTH)
+      } else {
+        cutAt = TG_LIMITS.MAX_MESSAGE_LENGTH
+        const lastNewline = remaining.lastIndexOf('\n', cutAt)
+        if (lastNewline > TG_LIMITS.MAX_MESSAGE_LENGTH * 0.8) cutAt = lastNewline
+      }
+
+      chunks.push(remaining.slice(0, cutAt))
+      remaining = remaining.slice(cutAt)
     }
 
     return chunks
@@ -434,6 +492,17 @@ export class TelegramPlatform implements Platform {
   private handler?: MessageHandler
   /** 已发送过 menuKeyboard 的 chatId 集合 */
   private menuSentChats = new Set<string>()
+  /**
+   * 媒体组（相册）聚合缓冲区：key = media_group_id
+   * TG 把同一相册的多张图作为独立 update 推送，每张含相同 media_group_id；
+   * 这里在 800ms 安静窗口内累积，再合并为单条 PlatformMessage 派发，
+   * 避免下游"第一张抢锁、后续被拒"的问题。
+   */
+  private mediaGroups = new Map<string, {
+    msg: PlatformMessage
+    timer: ReturnType<typeof setTimeout>
+  }>()
+  private static readonly MEDIA_GROUP_WINDOW_MS = 800
 
   /** 解析复合 chatId（chatId 或 chatId:threadId） */
   private parseChatId(chatId: string): { chatId: string; threadId?: number } {
@@ -442,6 +511,46 @@ export class TelegramPlatform implements Platform {
       return { chatId: chatId.slice(0, idx), threadId: Number(chatId.slice(idx + 1)) }
     }
     return { chatId }
+  }
+
+  /**
+   * 累积同一 media_group_id 的多个媒体消息，安静期到再合并派发。
+   * 第一条消息建立 buffer（保留 caption / messageId / chatId），后续消息只追加 attachments，
+   * 同时把 caption 拼到 content 末尾（TG 通常只在第一张挂 caption，但用户也可能逐张写）。
+   */
+  private bufferMediaGroup(groupId: string, msg: PlatformMessage): void {
+    const existing = this.mediaGroups.get(groupId)
+    if (!existing) {
+      const timer = setTimeout(() => this.flushMediaGroup(groupId), TelegramPlatform.MEDIA_GROUP_WINDOW_MS)
+      this.mediaGroups.set(groupId, { msg: { ...msg }, timer })
+      return
+    }
+    clearTimeout(existing.timer)
+    if (msg.attachments?.length) {
+      existing.msg.attachments = [...(existing.msg.attachments || []), ...msg.attachments]
+    }
+    if (msg.content && msg.content.trim() && msg.content !== existing.msg.content) {
+      existing.msg.content = existing.msg.content
+        ? `${existing.msg.content}\n${msg.content}`
+        : msg.content
+    }
+    existing.timer = setTimeout(() => this.flushMediaGroup(groupId), TelegramPlatform.MEDIA_GROUP_WINDOW_MS)
+  }
+
+  /** 派发已聚合的媒体组消息 */
+  private flushMediaGroup(groupId: string): void {
+    const buf = this.mediaGroups.get(groupId)
+    if (!buf) return
+    this.mediaGroups.delete(groupId)
+    if (!this.handler) return
+    logger.info('Telegram media group flushed', {
+      groupId,
+      attachments: buf.msg.attachments?.length || 0,
+      hasCaption: !!buf.msg.content,
+    })
+    this.handler(buf.msg).catch((error) => {
+      logger.error('Error in media group handler', { error: String(error) })
+    })
   }
 
   constructor(config: TelegramConfig) {
@@ -527,24 +636,30 @@ export class TelegramPlatform implements Platform {
         const age = Date.now() - msg.date * 1000
         if (age > 60000) return
 
-        logger.info('Photo received', { chatId: msg.chat.id, user: msg.from?.username || msg.from?.id })
+        logger.info('Photo received', { chatId: msg.chat.id, user: msg.from?.username || msg.from?.id, mediaGroupId: msg.media_group_id })
 
         // 取最大尺寸的图片
         const photo = msg.photo[msg.photo.length - 1]
         const attachment = await this.downloadFile(photo.file_id, 'photo.jpg', 'image/jpeg')
         if (!attachment) return
 
+        const composedChatId = msg.message_thread_id !== undefined
+          ? `${msg.chat.id}:${msg.message_thread_id}`
+          : String(msg.chat.id)
+
         const platformMsg: PlatformMessage = {
           platform: this.name,
-          chatId: String(msg.chat.id),
+          chatId: composedChatId,
           userId: String(msg.from?.id || ''),
           content: msg.caption || '',
           messageId: String(msg.message_id),
           attachments: [attachment],
         }
 
-        if (msg.message_thread_id !== undefined) {
-          platformMsg.chatId = `${msg.chat.id}:${msg.message_thread_id}`
+        // 媒体组（相册）聚合：同一 media_group_id 的多张图合并为一条
+        if (msg.media_group_id) {
+          this.bufferMediaGroup(msg.media_group_id, platformMsg)
+          return
         }
 
         this.handler(platformMsg).catch((error) => {
@@ -577,17 +692,23 @@ export class TelegramPlatform implements Platform {
         if (!attachment) return
         if (isImage) attachment.type = 'image'
 
+        const composedChatId = msg.message_thread_id !== undefined
+          ? `${msg.chat.id}:${msg.message_thread_id}`
+          : String(msg.chat.id)
+
         const platformMsg: PlatformMessage = {
           platform: this.name,
-          chatId: String(msg.chat.id),
+          chatId: composedChatId,
           userId: String(msg.from?.id || ''),
           content: msg.caption || '',
           messageId: String(msg.message_id),
           attachments: [attachment],
         }
 
-        if (msg.message_thread_id !== undefined) {
-          platformMsg.chatId = `${msg.chat.id}:${msg.message_thread_id}`
+        // 媒体组（多文件）聚合
+        if (msg.media_group_id) {
+          this.bufferMediaGroup(msg.media_group_id, platformMsg)
+          return
         }
 
         this.handler(platformMsg).catch((error) => {
@@ -752,12 +873,19 @@ export class TelegramPlatform implements Platform {
   async send(chatId: string, text: string, options?: SendOptions): Promise<string> {
     const { chatId: realChatId, threadId } = this.parseChatId(chatId)
 
+    // 预校验：若声明 Markdown 但实体不平衡，直接降级为 plain text，避免反复 try-fail
+    let effectiveParseMode = options?.parseMode === 'text' ? undefined : options?.parseMode
+    if (effectiveParseMode === 'Markdown' && !isMarkdownBalanced(text)) {
+      logger.debug('Skip Markdown for unbalanced entities, sending as plain text', { chatId: realChatId })
+      effectiveParseMode = undefined
+    }
+
     try {
       return await withRetry(
         async () => {
           const inlineKb = this.buildInlineKeyboard(options?.inlineKeyboard)
           const result = await this.bot.api.sendMessage(realChatId, text, {
-            parse_mode: options?.parseMode === 'text' ? undefined : options?.parseMode,
+            parse_mode: effectiveParseMode,
             reply_to_message_id: options?.replyTo ? Number(options.replyTo) : undefined,
             reply_markup: this.getReplyMarkup(realChatId, inlineKb),
             message_thread_id: threadId,
@@ -768,9 +896,16 @@ export class TelegramPlatform implements Platform {
         'sendMessage'
       )
     } catch (error) {
-      logger.error('Error sending Telegram message after retries', { chatId: realChatId, error: String(error) })
+      const errStr = String(error)
+      const isParseError = errStr.includes("can't parse entities")
+      // 解析错误是已知的可降级情况，不需要 error 级日志
+      if (isParseError) {
+        logger.debug('Markdown parse failed in send, falling back to plain text', { chatId: realChatId })
+      } else {
+        logger.error('Error sending Telegram message after retries', { chatId: realChatId, error: errStr })
+      }
       // 如果 Markdown 解析失败，尝试发送纯文本（最后一次尝试）
-      if (options?.parseMode === 'Markdown') {
+      if (effectiveParseMode === 'Markdown' || isParseError) {
         try {
           const inlineKb = this.buildInlineKeyboard(options?.inlineKeyboard)
           const result = await this.bot.api.sendMessage(realChatId, text, {
@@ -874,73 +1009,32 @@ export class TelegramPlatform implements Platform {
       .replace(/'/g, '&#x27;')
   }
 
-  /** 发送帮助菜单 */
-  async sendHelpMenu(chatId: string, groupKey?: string, messageId?: string): Promise<void> {
+  /** 发送帮助菜单（扁平版：所有分组一次性展示，无切换按钮） */
+  async sendHelpMenu(chatId: string, _groupKey?: string, messageId?: string): Promise<void> {
     const { chatId: realChatId, threadId } = this.parseChatId(chatId)
-    const normalizedKey = (groupKey || defaultHelpGroupKey).toLowerCase().trim()
-    const currentGroup = helpMenuGroups.find(g => g.key === normalizedKey) || helpMenuGroups[0]
 
-    // 构建帮助文本
-    const header = `🤖 *PTRS 帮助中心*\n\n`
-    const groupTitle = `*【${currentGroup.title}】*\n\n`
-
-    // 构建命令列表
-    const commandList = currentGroup.items
-      .map(item => `▸ \`${item.command}\` — ${item.desc}`)
-      .join('\n')
-
-    const footer = `\n_💡 点击下方按钮切换分类或执行操作_`
-
-    const text = `${header}${groupTitle}${commandList}${footer}`
-
-    // 构建键盘
-    const keyboard = new InlineKeyboard()
-
-    // 第一行：当前分组指示 + 导航按钮（每组一个，最多4个）
-    const navButtons: { text: string; callback_data: string }[] = helpMenuGroups.map(group => ({
-      text: group.key === currentGroup.key ? `◉ ${group.title}` : `○ ${group.title}`,
-      callback_data: `help:${group.key}`,
-    }))
-
-    // 每行最多 2 个导航按钮
-    for (let i = 0; i < navButtons.length; i += 2) {
-      if (i + 1 < navButtons.length) {
-        keyboard.row(navButtons[i], navButtons[i + 1])
-      } else {
-        keyboard.row(navButtons[i])
-      }
-    }
-
-    // 第二行：快捷操作按钮（当前分组的前3个命令）
-    const quickActions = currentGroup.items.slice(0, 3)
-    if (quickActions.length > 0) {
-      for (const item of quickActions) {
-        keyboard.row({ text: `▶ ${item.command}`, callback_data: item.action })
-      }
-    }
-
-    // 第三行：返回主菜单按钮
-    keyboard.row({ text: '📋 主菜单', callback_data: `help:${defaultHelpGroupKey}` })
+    // 构建帮助文本：标题 + 各分组小标题 + 命令列表
+    const sections = helpMenuGroups.map(group => {
+      const list = group.items.map(item => `▸ \`${item.command}\` — ${item.desc}`).join('\n')
+      return `*${group.title}*\n${list}`
+    })
+    const text = `*PTRS 帮助中心*\n\n${sections.join('\n\n')}`
 
     try {
       if (messageId) {
-        // 编辑已有消息（来自 InlineKeyboard 回调）
         await this.bot.api.editMessageText(realChatId, Number(messageId), text, {
           parse_mode: 'Markdown',
-          reply_markup: keyboard,
         })
       } else {
-        // 发送新消息
         await this.bot.api.sendMessage(realChatId, text, {
           parse_mode: 'Markdown',
-          reply_markup: keyboard,
           message_thread_id: threadId,
         })
       }
     } catch (error) {
       logger.error('Error sending help menu', { chatId: realChatId, error: String(error) })
-      // 降级：发送纯文本帮助
-      await this.send(chatId, `🤖 *PTRS 帮助*\n\n${commandList}`, { parseMode: 'Markdown' })
+      // 降级：去掉 markdown
+      await this.send(chatId, text.replace(/[*`]/g, ''))
     }
   }
 
@@ -1087,12 +1181,12 @@ export class TelegramPlatform implements Platform {
       // 构建下载 URL
       const url = `https://api.telegram.org/file/bot${this.config.token}/${file.file_path}`
 
-      // 使用 bot 的 fetch 配置（可能需要代理）
-      const fetchOptions: RequestInit = {}
+      // 注意：Node 原生 fetch（undici）不识别 `agent` 字段，必须用 `dispatcher`
+      const fetchOptions: RequestInit & { dispatcher?: ProxyAgent } = {
+        signal: AbortSignal.timeout(60_000),
+      }
       if (this.config.proxy) {
-        const agent = new HttpsProxyAgent(this.config.proxy)
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        ;(fetchOptions as any).agent = agent
+        fetchOptions.dispatcher = new ProxyAgent(this.config.proxy)
       }
 
       const response = await fetch(url, fetchOptions)
@@ -1112,7 +1206,12 @@ export class TelegramPlatform implements Platform {
         data: base64,
       }
     } catch (error) {
-      logger.error('Error downloading Telegram file', { fileId, error: String(error) })
+      const err = error as Error & { cause?: unknown }
+      logger.error('Error downloading Telegram file', {
+        fileId,
+        error: String(err),
+        cause: err.cause ? String(err.cause) : undefined,
+      })
       return null
     }
   }

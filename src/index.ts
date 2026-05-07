@@ -6,6 +6,7 @@ import { ClaudeAgent } from './agents/claude.js'
 import { CodexAgent } from './agents/codex.js'
 import { TelegramPlatform } from './platforms/telegram.js'
 import { FeishuPlatform } from './platforms/feishu.js'
+import { WeixinPlatform } from './platforms/weixin/index.js'
 import { logger, initLogger } from './utils/logger.js'
 import type { Agent, Platform } from './core/types.js'
 
@@ -32,6 +33,7 @@ export default async function main() {
     systemPrompt: config.agent.systemPrompt,
     settingSources: config.agent.settingSources,
     cwd: workDir,
+    thinking: config.claude?.thinking,
   })
   agents.set('claude', claudeAgent)
 
@@ -61,6 +63,13 @@ export default async function main() {
     const feishu = new FeishuPlatform(config.platforms.feishu)
     platforms.set('feishu', feishu)
     logger.info('Feishu platform initialized')
+  }
+
+  // 微信（个人，ilink bot）平台
+  if (config.platforms.weixin?.enabled !== false && config.platforms.weixin?.token) {
+    const weixin = new WeixinPlatform(config.platforms.weixin)
+    platforms.set('weixin', weixin)
+    logger.info('Weixin platform initialized')
   }
 
   if (platforms.size === 0) {
@@ -109,7 +118,9 @@ export default async function main() {
     logger.info('Starting platform', { name })
     startPromises.push(
       platform.start(async (msg) => {
-        await engine.handleMessage(msg)
+        // 走入站聚合层：等待短窗口内连续到达的图片/文字合并为一条消息，
+        // 解决"图文必须分开发"导致的多张图片只识别第一张的问题
+        await engine.enqueueIncoming(msg)
       })
     )
   }

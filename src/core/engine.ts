@@ -1,16 +1,30 @@
 // 消息处理引擎
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, unlinkSync, watch, type FSWatcher } from 'fs'
-import { execSync } from 'child_process'
+import { execSync, spawn } from 'child_process'
+import { fileURLToPath } from 'url'
 import { isAbsolute, resolve, join } from 'path'
 import { homedir } from 'os'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'http'
-import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, PermissionResult, StreamingController, DirCardData, StatusCardData, SessionListCardData, SkillsCardData, McpCardData, AgentEvent, McpServerConfig } from './types.js'
+import type { Agent, Platform, PlatformMessage, AppConfig, PermissionMode, PermissionResult, StreamingController, DirCardData, StatusCardData, SessionListCardData, SkillsCardData, McpCardData, AgentEvent, McpServerConfig, UIConfig, ThinkingConfig, PlatformUIOverride, Attachment } from './types.js'
 import { SessionManager } from './session.js'
 import { parseCommand, getHelpText, isPublicCommand } from './command.js'
+import { loadConfig } from '../config/index.js'
 import { logger } from '../utils/logger.js'
 import { DirHistory } from './dir-history.js'
 import { SkillRegistry, buildSkillInvocationPrompt, type Skill } from './skill.js'
+
+/**
+ * 把毫秒格式化为 "X.Xs" 或 "Mm Ss"（参考 openclaw-lark/builder.ts:180-183）。
+ * <60s 保留一位小数；>=60s 拆成分秒。
+ */
+function formatElapsed(ms: number): string {
+  const seconds = ms / 1000
+  if (seconds < 60) return `${seconds.toFixed(1)}s`
+  const m = Math.floor(seconds / 60)
+  const s = Math.round(seconds % 60)
+  return `${m}m ${s}s`
+}
 
 /**
  * AI 回复消息底部的快捷操作按钮（Telegram InlineKeyboard）
@@ -31,6 +45,28 @@ const REPLY_QUICK_ACTIONS = [
   ],
 ]
 
+/** 解析后的思考过程配置 */
+interface ResolvedThinking {
+  enabled: boolean
+  collapsible: boolean
+  maxLength: number
+  encryptedFallback: 'hide' | 'placeholder' | 'badge'
+}
+
+/** 解析后的 UI 配置（保证字段都有值） */
+interface ResolvedUI {
+  streaming: { enabled: boolean; intervalMs: number }
+  footer: { enabled: boolean; status: boolean; elapsed: boolean; model: boolean; workDir: boolean; cost: boolean }
+  thinking: ResolvedThinking
+  toolSummary: {
+    enabled: boolean
+    collapsible: boolean
+    maxTools: number
+    maxInputLength: number
+    maxOutputLength: number
+  }
+}
+
 /** 引擎配置 */
 export interface EngineConfig {
   appConfig: AppConfig & { projects: { platform: string; workDir: string }[] }
@@ -50,6 +86,8 @@ export interface SendRequest {
 interface ChatMessageState {
   thinkingContent: string
   thinkingStartTime?: Date
+  /** 思考结束时间（首个 text/tool 事件到达时冻结） */
+  thinkingEndTime?: Date
   startTime?: Date
   visibleTools: Array<{ name: string; description: string; status: 'pending' | 'done'; input?: string; addedAt: number }>
   completedTools: Array<{ name: string; description: string; input?: string; result?: string; timestamp?: Date }>
@@ -115,6 +153,27 @@ export class Engine {
   private allMcpServers: Record<string, McpServerConfig> = {}
   /** 被禁用的 MCP 服务器名称（持久化） */
   private disabledMcpServers = new Set<string>()
+  /** 解析后的 UI 配置（流式/footer/thinking） */
+  private uiConfig: ResolvedUI
+  /**
+   * 入站消息聚合策略：等文字到达才 flush。
+   *
+   * 解决"图文必须分开发"导致多图丢失的问题：
+   * - 收到附件（无文字）：进 buffer，不派发，等用户的文字描述
+   * - 收到文字：合并所有累积附件 + 当前文字 → 一次性派发
+   * - 纯文字（buffer 空）：直接派发，零延迟
+   * - 兜底：附件在 buffer 中驻留超过 TAIL_MS 自动 flush（防止只发图不发文字时内存泄漏）
+   */
+  private static readonly INCOMING_MERGE_TAIL_MS = 5 * 60 * 1000
+  /** 入站消息缓冲区：key = `${platform}:${chatId}:${userId}` */
+  private incomingBuffers = new Map<string, {
+    firstMsg: PlatformMessage
+    texts: string[]
+    attachments: Attachment[]
+    timer?: ReturnType<typeof setTimeout>
+  }>()
+  /** 每个平台的有效 thinking 配置（global + 平台 override 合并后的结果） */
+  private platformThinking = new Map<string, ResolvedThinking>()
   /** Claude 默认模型列表（配置未指定时的回退） */
   private static readonly DEFAULT_CLAUDE_MODELS = [
     { key: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
@@ -148,6 +207,8 @@ export class Engine {
     this.agents = config.agents
     this.platforms = config.platforms
     this.appConfig = config.appConfig
+    this.uiConfig = Engine.resolveUiConfig(config.appConfig.ui)
+    this.rebuildPlatformThinking()
     this.currentMode = config.appConfig.agent.permissions?.defaultMode || 'acceptEdits'
     this.currentModel = config.appConfig.agent.model || (config.appConfig.agentType === 'codex' ? 'o4-mini' : 'claude-sonnet-4-6')
     this.activeAgentName = config.appConfig.agentType || 'claude'
@@ -512,6 +573,100 @@ export class Engine {
     return true
   }
 
+  /**
+   * 平台层入口：聚合短时间内连续到达的图片/文字，再交给 handleMessage。
+   *
+   * 背景：
+   * - 微信：图片与文字必须分两条发送
+   * - Telegram / 飞书：多张图片以独立消息推送，caption 只在第一张
+   * 旧逻辑下第一张图先抢占 activeChats 锁，后续图片/文字被
+   * "当前有对话正在进行" 拒绝 → 用户感觉"只识别第一张图"。
+   *
+   * 现在按 (platform, chatId, userId) 维度做 debounce 聚合：
+   * 每条新消息到达就重置定时器，安静 INCOMING_MERGE_WINDOW_MS 后
+   * 把累积的 attachments + 拼接的文本作为一条消息派发。
+   *
+   * 命令 / 卡片回调 走即时通道，不进入聚合。
+   */
+  async enqueueIncoming(msg: PlatformMessage): Promise<void> {
+    if (this.isInstantInbound(msg)) {
+      await this.handleMessage(msg)
+      return
+    }
+
+    const key = `${msg.platform}:${msg.chatId}:${msg.userId}`
+    const hasText = !!(msg.content && msg.content.trim())
+    const hasAtt = !!(msg.attachments && msg.attachments.length)
+
+    let buf = this.incomingBuffers.get(key)
+
+    // 快路径：纯文字 & buffer 空 → 零延迟直接派发
+    if (!buf && hasText && !hasAtt) {
+      await this.handleMessage(msg)
+      return
+    }
+
+    if (!buf) {
+      buf = { firstMsg: msg, texts: [], attachments: [] }
+      this.incomingBuffers.set(key, buf)
+    }
+
+    if (hasAtt) buf.attachments.push(...(msg.attachments || []))
+    if (hasText) buf.texts.push(msg.content.trim())
+
+    // 清掉旧的兜底定时器（任何路径都要重置）
+    if (buf.timer) {
+      clearTimeout(buf.timer)
+      buf.timer = undefined
+    }
+
+    if (hasText) {
+      // 看到文字 → 立即 flush（合并此前累积的所有附件 + 当前文字）
+      void this.flushIncoming(key)
+    } else {
+      // 仍只有附件 → 不派发，启动兜底定时器防止 buffer 永远不释放
+      buf.timer = setTimeout(() => { void this.flushIncoming(key) }, Engine.INCOMING_MERGE_TAIL_MS)
+      logger.info('Buffered incoming attachment, waiting for text', {
+        platform: msg.platform,
+        chatId: msg.chatId,
+        attachments: buf.attachments.length,
+      })
+    }
+  }
+
+  /** 命令 / 卡片回调等需要立即处理、不应被聚合的消息 */
+  private isInstantInbound(msg: PlatformMessage): boolean {
+    if (msg.isCallback) return true
+    const c = (msg.content || '').trimStart()
+    if (c.startsWith('[callback]') || c.startsWith('[card-act]') || c.startsWith('[card-nav]')) return true
+    // 以 / 开头一律即时（命令 / skill / mcp 快捷调用），避免给命令引入 1.5s 延迟
+    if (c.startsWith('/')) return true
+    return false
+  }
+
+  /** 冲刷指定 chat 的入站缓冲，合并后派发到 handleMessage */
+  private async flushIncoming(key: string): Promise<void> {
+    const buf = this.incomingBuffers.get(key)
+    if (!buf) return
+    this.incomingBuffers.delete(key)
+    if (buf.timer) clearTimeout(buf.timer)
+
+    const merged: PlatformMessage = {
+      ...buf.firstMsg,
+      content: buf.texts.join('\n'),
+      attachments: buf.attachments.length ? buf.attachments : undefined,
+    }
+
+    logger.info('Merged incoming messages', {
+      platform: merged.platform,
+      chatId: merged.chatId,
+      texts: buf.texts.length,
+      attachments: buf.attachments.length,
+    })
+
+    await this.handleMessage(merged)
+  }
+
   /** 处理平台消息 */
   async handleMessage(msg: PlatformMessage): Promise<void> {
     try {
@@ -521,11 +676,11 @@ export class Engine {
       return
     }
 
-    logger.debug('Message received', {
+    logger.info('Message received', {
       platform: msg.platform,
       chatId: msg.chatId,
       userId: msg.userId,
-      content: msg.content.slice(0, 50) + (msg.content.length > 50 ? '...' : '')
+      content: msg.content.slice(0, 200) + (msg.content.length > 200 ? '...' : '')
     })
 
     // 公开命令（无需权限检查）
@@ -663,8 +818,10 @@ export class Engine {
   // ============== 每对话独立的统一消息状态 ==============
   /** 每个 chatId 独立的消息状态（支持多 topic 并发） */
   private chatStates = new Map<string, ChatMessageState>()
-  /** 编辑节流间隔（ms） */
-  private readonly EDIT_THROTTLE_INTERVAL = 150
+  /** 编辑节流间隔（ms），由 ui.streaming.intervalMs 配置 */
+  private get editThrottleInterval(): number {
+    return this.uiConfig.streaming.intervalMs
+  }
 
   /** 获取指定 chatId 的消息状态（不存在则创建） */
   private getChatState(chatId: string): ChatMessageState {
@@ -673,6 +830,7 @@ export class Engine {
       s = {
         thinkingContent: '',
         thinkingStartTime: undefined,
+        thinkingEndTime: undefined,
         startTime: undefined,
         visibleTools: [],
         completedTools: [],
@@ -722,29 +880,37 @@ export class Engine {
       case 'text':
         // 文本消息 - 追加到统一状态的文本区域
         if (accumulatedText) {
+          // 文本到达，冻结 thinking 计时
+          if (state.thinkingStartTime && !state.thinkingEndTime) {
+            state.thinkingEndTime = new Date()
+          }
           state.textContent = accumulatedText
           await this.editOrSend(platform, chatId)
         }
         break
 
       case 'thinking':
-        // 思考过程 - 追加到统一状态的 thinking 区域
-        if (event.content) {
-          // 记录开始时间（首次 thinking）
+        // 思考过程 - 即使内容为空也要标记思考已开始（部分模型/网关只返回加密签名，无明文 thinking_delta）
+        {
           const isFirstThinking = !state.thinkingStartTime
-          if (isFirstThinking) {
+          if (!state.thinkingStartTime) {
             state.thinkingStartTime = new Date()
           }
-          // 追加 thinking 内容（多段 thinking 可能分多次到达）
-          if (state.thinkingContent) {
-            state.thinkingContent += '\n\n' + event.content
-          } else {
-            state.thinkingContent = event.content
+          // 新一轮 thinking 到达，清除上一轮的结束时间
+          state.thinkingEndTime = undefined
+          // 追加 thinking 内容（多段 thinking 可能分多次到达；空内容只用于标记已开始）
+          if (event.content) {
+            if (state.thinkingContent) {
+              state.thinkingContent += event.content
+            } else {
+              state.thinkingContent = event.content
+            }
           }
-          logger.debug('Thinking event', { 
-            isFirstThinking, 
+          logger.debug('Thinking event', {
+            isFirstThinking,
             hasMessageId: !!state.messageId,
-            thinkingLen: state.thinkingContent.length 
+            thinkingLen: state.thinkingContent.length,
+            empty: !event.content,
           })
           // 首次 thinking 强制立即发送，确保在 tool_use 之前显示
           await this.editOrSend(platform, chatId, isFirstThinking)
@@ -753,6 +919,10 @@ export class Engine {
 
       case 'tool_use':
         // 工具调用 - 添加到可见工具列表
+        // 工具调用到达，冻结 thinking 计时
+        if (state.thinkingStartTime && !state.thinkingEndTime) {
+          state.thinkingEndTime = new Date()
+        }
         logger.debug('Tool use event', { 
           tool: event.toolName, 
           hasMessageId: !!state.messageId,
@@ -879,20 +1049,240 @@ export class Engine {
 
 
 
+  /** 解析 UI 配置（保证字段都有值） */
+  private static resolveUiConfig(ui?: UIConfig): ResolvedUI {
+    return {
+      streaming: {
+        enabled: ui?.streaming?.enabled ?? true,
+        intervalMs: ui?.streaming?.intervalMs ?? 200,
+      },
+      footer: {
+        enabled: ui?.footer?.enabled ?? true,
+        status: ui?.footer?.status ?? true,
+        elapsed: ui?.footer?.elapsed ?? true,
+        model: ui?.footer?.model ?? true,
+        workDir: ui?.footer?.workDir ?? true,
+        cost: ui?.footer?.cost ?? true,
+      },
+      thinking: Engine.resolveThinkingConfig(ui?.thinking),
+      toolSummary: {
+        enabled: ui?.toolSummary?.enabled ?? true,
+        collapsible: ui?.toolSummary?.collapsible ?? true,
+        maxTools: ui?.toolSummary?.maxTools ?? 8,
+        maxInputLength: ui?.toolSummary?.maxInputLength ?? 1200,
+        maxOutputLength: ui?.toolSummary?.maxOutputLength ?? 1200,
+      },
+    }
+  }
+
+  /** 解析 thinking 配置：override（平台级）覆盖 global，再补默认值 */
+  private static resolveThinkingConfig(global?: ThinkingConfig, override?: ThinkingConfig): ResolvedThinking {
+    return {
+      enabled: override?.enabled ?? global?.enabled ?? true,
+      collapsible: override?.collapsible ?? global?.collapsible ?? true,
+      maxLength: override?.maxLength ?? global?.maxLength ?? 1500,
+      encryptedFallback: override?.encryptedFallback ?? global?.encryptedFallback ?? 'hide',
+    }
+  }
+
+  /** 重新计算每个平台的有效 thinking 配置（global + 平台 override） */
+  private rebuildPlatformThinking(): void {
+    this.platformThinking.clear()
+    const globalT = this.appConfig.ui?.thinking
+    const platforms = this.appConfig.platforms || {}
+    for (const name of Object.keys(platforms) as Array<keyof typeof platforms>) {
+      const p = platforms[name] as { ui?: PlatformUIOverride } | undefined
+      this.platformThinking.set(
+        name as string,
+        Engine.resolveThinkingConfig(globalT, p?.ui?.thinking)
+      )
+    }
+  }
+
+  /** 取指定平台的有效 thinking 配置（无平台覆盖时回退全局解析结果） */
+  private getThinkingCfg(platformName: string): ResolvedThinking {
+    return this.platformThinking.get(platformName) ?? this.uiConfig.thinking
+  }
+
+  /** 当前消息状态对应的状态标签（仅流式过程中显示，最终消息隐藏） */
+  private getStatusLabel(state: ChatMessageState, isFinal = false): string {
+    if (isFinal) return ''
+    if (state.visibleTools.some(t => t.name === 'API Retry')) return 'API 重试中'
+    if (state.visibleTools.some(t => t.status === 'pending')) return '调用工具中'
+    if (state.textContent) return '生成中'
+    return '思考中'
+  }
+
+  /** 构建统一 footer 主行纯文本（状态 · 耗时 · 模型 · 目录） */
+  private buildFooterPlain(state: ChatMessageState, opts: { isFinal?: boolean } = {}): string {
+    const cfg = this.uiConfig.footer
+    if (!cfg.enabled) return ''
+    const parts: string[] = []
+    if (cfg.status) {
+      const label = this.getStatusLabel(state, opts.isFinal)
+      if (label) parts.push(label)
+    }
+    if (cfg.elapsed && state.startTime) {
+      const elapsedSec = (Date.now() - state.startTime.getTime()) / 1000
+      if (elapsedSec >= 0.05) parts.push(`耗时 ${elapsedSec.toFixed(1)}s`)
+    }
+    if (cfg.model && state.model) parts.push(state.model)
+    if (cfg.workDir && state.workDir) {
+      const dirName = state.workDir.replace(/\\/g, '/').split('/').filter(Boolean).pop() || ''
+      if (dirName) parts.push(dirName)
+    }
+    return parts.join(' · ')
+  }
+
+  /** 构建 footer 第二行：token 用量 / 成本（仅 isFinal 时使用） */
+  private buildCostLinePlain(costUSD?: number, inputTokens?: number, outputTokens?: number): string {
+    if (!this.uiConfig.footer.cost) return ''
+    const parts: string[] = []
+    const fmt = (n: number) => {
+      if (n >= 10000) return `${(n / 1000).toFixed(0)}k`
+      if (n >= 1000) return `${(n / 1000).toFixed(1)}k`
+      return `${n}`
+    }
+    if ((inputTokens && inputTokens > 0) || (outputTokens && outputTokens > 0)) {
+      parts.push(`↑ ${fmt(inputTokens || 0)} ↓ ${fmt(outputTokens || 0)}`)
+    }
+    if (costUSD !== undefined && costUSD > 0) {
+      parts.push(`$${costUSD.toFixed(4)}`)
+    }
+    return parts.join(' · ')
+  }
+
+  /** 构建 TG 思考过程区块（HTML，带预算控制） */
+  private buildThinkingHtml(state: ChatMessageState, budget: number): string {
+    const cfg = this.getThinkingCfg('telegram')
+    if (!cfg.enabled || !state.thinkingStartTime || budget < 60) return ''
+    // 思考块刚开始但 thinking_delta 尚未到达时不渲染，避免闪烁
+    // 只有 thinking 块结束（出现 text/tool 或对话完成）后仍为空才视为"模型未返回明文"
+    const blockEnded = !!state.thinkingEndTime || state.hasSentFinal
+    const hasPlain = !!state.thinkingContent
+    if (!hasPlain && !blockEnded) return ''
+
+    const title = this.getThinkingTitle(state).zh
+
+    // 加密兜底分支：模型只下发了 signature，没有明文 thinking_delta
+    if (!hasPlain) {
+      switch (cfg.encryptedFallback) {
+        case 'hide':
+          return ''
+        case 'badge':
+          // 仅渲染标题（斜体），不带正文 blockquote
+          return `<i>💭 ${this.escapeHtml(title)}</i>`
+        case 'placeholder':
+        default: {
+          const escaped = this.escapeHtml('（模型未返回思考过程明文，已加密保护）')
+          const tag = cfg.collapsible ? '<blockquote expandable>' : '<blockquote>'
+          return `${tag}${title}\n${escaped}</blockquote>`
+        }
+      }
+    }
+
+    // 正常路径：有明文
+    const escaped = this.escapeHtml(state.thinkingContent)
+    const maxLen = Math.min(Math.max(budget, 100), cfg.maxLength)
+    const truncated = escaped.length > maxLen ? escaped.slice(0, maxLen) + '...' : escaped
+    const tag = cfg.collapsible ? '<blockquote expandable>' : '<blockquote>'
+    return `${tag}${title}\n${truncated}</blockquote>`
+  }
+
+  /** 构建飞书思考过程元素（折叠/普通，样式参考 openclaw-lark/builder.ts:486-523） */
+  private buildThinkingFeishu(state: ChatMessageState): Record<string, unknown> | null {
+    const cfg = this.getThinkingCfg('feishu')
+    if (!cfg.enabled || !state.thinkingStartTime) return null
+    const blockEnded = !!state.thinkingEndTime || state.hasSentFinal
+    const hasPlain = !!state.thinkingContent
+    if (!hasPlain && !blockEnded) return null
+
+    const t = this.getThinkingTitle(state)
+
+    // 加密兜底分支
+    if (!hasPlain) {
+      if (cfg.encryptedFallback === 'hide') return null
+      if (cfg.encryptedFallback === 'badge') {
+        // 仅一行灰色标题，不渲染折叠面板
+        return { tag: 'markdown', content: `<font color='grey'>💭 ${t.zh}</font>` }
+      }
+      // 'placeholder'：走原占位逻辑
+    }
+
+    const rawContent = state.thinkingContent || '_（模型未返回思考过程明文，已加密保护）_'
+    const truncated = rawContent.length > cfg.maxLength
+      ? rawContent.slice(0, cfg.maxLength) + '...'
+      : rawContent
+    if (cfg.collapsible) {
+      return {
+        tag: 'collapsible_panel',
+        // 思考进行中默认展开（让用户实时看到进度），结束后折叠节省空间
+        expanded: !blockEnded,
+        header: {
+          title: {
+            tag: 'markdown',
+            content: `💭 ${t.en}`,
+            i18n_content: {
+              zh_cn: `💭 ${t.zh}`,
+              en_us: `💭 ${t.en}`,
+            },
+          },
+          vertical_align: 'center',
+          icon: {
+            tag: 'standard_icon',
+            token: 'down-small-ccm_outlined',
+            size: '16px 16px',
+          },
+          icon_position: 'follow_text',
+          icon_expanded_angle: -180,
+        },
+        border: { color: 'grey', corner_radius: '5px' },
+        vertical_spacing: '8px',
+        padding: '8px 8px 8px 8px',
+        elements: [
+          { tag: 'markdown', content: truncated, text_size: 'notation' },
+        ],
+      }
+    }
+    return { tag: 'markdown', content: `💭 **${t.zh}**\n${truncated}` }
+  }
+
+  /**
+   * 思考过程标题：进行中显示"思考中… X.Xs"，结束后显示"思考了 X.Xs / Thought for X.Xs"。
+   * 返回双语对象以匹配飞书卡片 i18n_content（样式参考 openclaw-lark/builder.ts:160-183）。
+   */
+  private getThinkingTitle(state: ChatMessageState): { zh: string; en: string } {
+    if (!state.thinkingStartTime) return { zh: '思考过程', en: 'Thinking' }
+    // 思考已结束（出现了 text/tool_use 或对话已完成）：显示冻结时间
+    const endTime = state.thinkingEndTime || (state.hasSentFinal ? new Date() : null)
+    if (endTime) {
+      const ms = endTime.getTime() - state.thinkingStartTime.getTime()
+      if (ms < 50) return { zh: '思考过程', en: 'Thinking' }
+      const d = formatElapsed(ms)
+      return { zh: `思考了 ${d}`, en: `Thought for ${d}` }
+    }
+    // 思考进行中：实时显示
+    const ms = Date.now() - state.thinkingStartTime.getTime()
+    if (ms < 500) return { zh: '思考中…', en: 'Thinking…' }
+    const d = formatElapsed(ms)
+    return { zh: `思考中… ${d}`, en: `Thinking… ${d}` }
+  }
+
   /** 构建统一消息的 HTML 内容（Telegram） */
   private buildUnifiedHtml(state: ChatMessageState): string {
     const TG_LIMIT = 4000 // Telegram 4096 预留安全边距
 
     // 检查是否有实质内容
     const hasContent = state.thinkingContent ||
+                       state.thinkingStartTime ||
                        state.textContent ||
                        state.visibleTools.length > 0
 
-    const dirName = state.workDir?.replace(/\\/g, '/').split('/').filter(Boolean).pop() || ''
-    const statusInfo = `🤖 ${this.escapeHtml(state.model || '')}${dirName ? ` ｜ 📚 ${this.escapeHtml(dirName)}` : ''}`
+    const footerText = this.buildFooterPlain(state, { isFinal: false })
+    const footerBlock = footerText ? `\n\n<i>${this.escapeHtml(footerText)}</i>` : ''
 
     if (!hasContent) {
-      return `🤔  思考中...\n${statusInfo}`
+      return `思考中…${footerBlock}`
     }
 
     // 先构建工具区域和文本区域（这些是固定优先级较高的内容）
@@ -930,26 +1320,11 @@ export class Engine {
 
     // 计算 thinking 区域可用空间
     const otherLen = toolBlock.length + textBlock.length
-    // blockquote 标签开销: <blockquote>💭 思考过程 (XXs)\n...</blockquote> ≈ 50
-    const thinkingOverhead = 50
-    const thinkingBudget = TG_LIMIT - otherLen - thinkingOverhead
+    // blockquote 标签开销: <blockquote expandable>💭 思考过程\n...</blockquote> ≈ 60
+    const thinkingOverhead = 60
+    const thinkingBudget = TG_LIMIT - otherLen - thinkingOverhead - footerBlock.length
 
-    let thinkingBlock = ''
-    if (state.thinkingContent && thinkingBudget > 100) {
-      const escapedThinking = this.escapeHtml(state.thinkingContent)
-      const maxLen = Math.min(Math.max(thinkingBudget, 200), 1500)
-      const truncated = escapedThinking.length > maxLen
-        ? escapedThinking.slice(0, maxLen) + '...'
-        : escapedThinking
-      thinkingBlock = `<blockquote>💭 思考过程\n${truncated}</blockquote>`
-    }
-
-    // 底部状态栏（模型 + 项目 + 运行时间）
-    const elapsedTotal = state.startTime
-      ? Math.floor((Date.now() - state.startTime.getTime()) / 1000)
-      : 0
-    const timePart = elapsedTotal > 0 ? ` · ${elapsedTotal}s` : ''
-    const footerBlock = `\n\n<i>${statusInfo}${timePart}</i>`
+    const thinkingBlock = this.buildThinkingHtml(state, thinkingBudget)
 
     let result = (thinkingBlock + toolBlock + textBlock + footerBlock).trim()
 
@@ -972,56 +1347,37 @@ export class Engine {
   /** 构建统一消息的飞书卡片 JSON */
   private buildUnifiedCard(state: ChatMessageState): string {
     const elements: Record<string, unknown>[] = []
-      
-    // 计算时间
-    const elapsed = state.startTime
-      ? Math.round((Date.now() - state.startTime.getTime()) / 1000)
-      : 0
-          
+
     // 检查是否有实质内容
     const hasContent = state.thinkingContent ||
+                       state.thinkingStartTime ||
                        state.textContent ||
                        state.visibleTools.length > 0
-          
-    const dirName = state.workDir?.replace(/\\/g, '/').split('/').filter(Boolean).pop() || ''
-    const statusInfo = `🤖 ${state.model || ''}${dirName ? ` ｜ 📚 ${dirName}` : ''}`
+
+    const footerText = this.buildFooterPlain(state, { isFinal: false })
+    const footerElement = footerText
+      ? { tag: 'markdown', content: `<font color='grey'>${footerText}</font>` }
+      : null
 
     // 如果没有实质内容，显示占位消息（纯文本）
     if (!hasContent) {
-      elements.push({ tag: 'markdown', content: `🤔  思考中...\n${statusInfo}` })
+      elements.push({ tag: 'markdown', content: '思考中…' })
+      if (footerElement) elements.push(footerElement)
       return JSON.stringify({
         schema: '2.0',
         config: { wide_screen_mode: true },
         body: { elements },
       })
     }
-      
-    // 区域1: thinking（可折叠面板）
-    if (state.thinkingContent) {
-      // 限制 thinking 长度
-      const maxThinkingLen = 1500
-      const truncatedThinking = state.thinkingContent.length > maxThinkingLen
-        ? state.thinkingContent.slice(0, maxThinkingLen) + '...'
-        : state.thinkingContent
 
-      elements.push({
-        tag: 'collapsible_panel',
-        header: {
-          title: { tag: 'plain_text', content: '💭 思考过程' },
-          icon: { tag: 'standard_icon', token: 'down-outlined' },
-          icon_position: 'right',
-        },
-        elements: [{ 
-          tag: 'markdown', 
-          content: truncatedThinking 
-        }],
-      })
-    }
-        
+    // 区域1: thinking（折叠/展开，由配置决定）
+    const thinkingElement = this.buildThinkingFeishu(state)
+    if (thinkingElement) elements.push(thinkingElement)
+
     // 区域2: 工具调用列表（最多3条）
     const hasTools = state.visibleTools.length > 0
     const hasText = state.textContent
-    
+
     if (hasTools) {
       const toolLines = state.visibleTools.map(tool => {
         const emoji = tool.status === 'pending' ? '🔵' : '🟢'
@@ -1037,7 +1393,7 @@ export class Engine {
       }).join('\n')  // 每行之间换行
       elements.push({ tag: 'markdown', content: toolLines })
     }
-        
+
     // 区域3: 文本内容
     if (hasText) {
       // 如果有工具区域，在工具后添加分割线
@@ -1051,9 +1407,8 @@ export class Engine {
       elements.push({ tag: 'markdown', content: '⏳ 处理中...' })
     }
 
-    // 底部状态栏（模型 + 项目 + 运行时间）
-    const timePart = elapsed > 0 ? ` · ${elapsed}s` : ''
-    elements.push({ tag: 'markdown', content: `<font color='grey'>${statusInfo}${timePart}</font>` })
+    // 底部 footer
+    if (footerElement) elements.push(footerElement)
 
     return JSON.stringify({
       schema: '2.0',
@@ -1080,11 +1435,15 @@ export class Engine {
       // 在链内部开头增加保护：done 后不再编辑
       if (state.hasSentFinal) return
       try {
+        // 流式输出关闭：仅首次发送占位（forceSend=true）和 done 事件可通过；中间增量编辑全部跳过
+        if (!this.uiConfig.streaming.enabled && !forceSend && state.messageId) {
+          return
+        }
         // 节流逻辑（forceSend 为 true 时跳过）
         const now = Date.now()
         const timeSinceLastEdit = now - state.lastEditTime
 
-        if (!forceSend && timeSinceLastEdit < this.EDIT_THROTTLE_INTERVAL) {
+        if (!forceSend && timeSinceLastEdit < this.editThrottleInterval) {
           // 设置节流定时器
           if (!state.editThrottleTimer) {
             state.hasPendingEdit = true
@@ -1096,7 +1455,7 @@ export class Engine {
                   logger.debug('Throttled edit failed', { error: String(err) })
                 })
               }
-            }, this.EDIT_THROTTLE_INTERVAL - timeSinceLastEdit)
+            }, this.editThrottleInterval - timeSinceLastEdit)
           }
           return
         }
@@ -1156,7 +1515,13 @@ export class Engine {
       // 这里仅作为保底
       return
     }
-    
+
+    // 不支持流式的平台（如微信 ilink）：流式期间完全不发，
+    // 等 done 时由 sendFinalSummaryMessage 一次性发完整 markdown 消息。
+    if (platform.supportsStreaming === false) {
+      return
+    }
+
     // 其他平台：发送普通文本
     const fbState = this.chatStates.get(chatId)
     if (fbState?.textContent) {
@@ -1165,13 +1530,18 @@ export class Engine {
   }
 
   /** 构建最终消息的 HTML 内容（done 时使用，不含工具行） */
-  private buildFinalHtml(state: ChatMessageState, costInfo?: string): string {
+  private buildFinalHtml(state: ChatMessageState, costUSD?: number, inputTokens?: number, outputTokens?: number): string {
     const TG_LIMIT = 4000
 
-    // 底部成本信息（最高优先级保留）
-    let costBlock = ''
-    if (costInfo) {
-      costBlock = `\n\n<i>${this.escapeHtml(costInfo)}</i>`
+    // footer 主行（状态 · 耗时 · 模型 · 目录）+ 第二行（token / 成本）
+    const footerText = this.buildFooterPlain(state, { isFinal: true })
+    const costText = this.buildCostLinePlain(costUSD, inputTokens, outputTokens)
+    let footerBlock = ''
+    if (footerText || costText) {
+      const lines: string[] = []
+      if (footerText) lines.push(this.escapeHtml(footerText))
+      if (costText) lines.push(this.escapeHtml(costText))
+      footerBlock = `\n\n<i>${lines.join('\n')}</i>`
     }
 
     // 文本区域
@@ -1180,83 +1550,55 @@ export class Engine {
       textBlock = '\n\n' + this.markdownToHtml(state.textContent)
     }
 
-    // thinking 区域预算：总空间减去文本和成本
-    const thinkingOverhead = 60 // <blockquote expandable>💭 思考过程 (XXs)\n...</blockquote>
-    const fixedLen = costBlock.length + thinkingOverhead
-    // 文本区域也可能需要截断，先算 thinking 最大空间
-    let thinkingBudget = TG_LIMIT - fixedLen - textBlock.length
+    // thinking 区域预算
+    const thinkingOverhead = 60
+    const fixedLen = footerBlock.length + thinkingOverhead
+    const thinkingBudget = TG_LIMIT - fixedLen - textBlock.length
 
-    let thinkingBlock = ''
-    if (state.thinkingContent) {
-      const escapedThinking = this.escapeHtml(state.thinkingContent)
-      // thinking 至少给 200 字符，最多 1500
-      const maxLen = Math.min(Math.max(thinkingBudget, 200), 1500)
-      const truncated = escapedThinking.length > maxLen
-        ? escapedThinking.slice(0, maxLen) + '...'
-        : escapedThinking
-      thinkingBlock = `<blockquote expandable>💭 思考过程\n${truncated}</blockquote>`
-    }
+    const thinkingBlock = this.buildThinkingHtml(state, thinkingBudget)
 
-    let result = (thinkingBlock + textBlock + costBlock).trim()
+    let result = (thinkingBlock + textBlock + footerBlock).trim()
 
-    // 如果仍然超长，从文本区域截断（保留 thinking 折叠块和 costBlock 完整）
+    // 如果仍然超长，从文本区域截断（保留 thinking 折叠块和 footer 完整）
     if (result.length > TG_LIMIT) {
-      const available = TG_LIMIT - thinkingBlock.length - costBlock.length - 10
+      const available = TG_LIMIT - thinkingBlock.length - footerBlock.length - 10
       if (available > 100 && state.textContent) {
         const converted = this.markdownToHtml(state.textContent)
         textBlock = '\n\n' + this.truncateHtml(converted, available)
-        result = (thinkingBlock + textBlock + costBlock).trim()
+        result = (thinkingBlock + textBlock + footerBlock).trim()
       }
     }
 
-    return result || '✅ 完成'
+    return result || '已完成'
   }
 
   /** 构建最终消息的飞书卡片 JSON */
-  private buildFinalCard(state: ChatMessageState, costInfo?: string): string {
+  private buildFinalCard(state: ChatMessageState, costUSD?: number, inputTokens?: number, outputTokens?: number): string {
     const elements: Record<string, unknown>[] = []
-      
-    // 构建底部成本信息
-    let costLine = ''
-    if (costInfo) {
-      costLine = costInfo
-    }
 
-    // 区域1: thinking 区域
-    if (state.thinkingContent) {
-      const maxThinkingLen = 1500
-      const truncatedThinking = state.thinkingContent.length > maxThinkingLen
-        ? state.thinkingContent.slice(0, maxThinkingLen) + '...'
-        : state.thinkingContent
+    // 区域1: thinking 区域（折叠/展开）
+    const thinkingElement = this.buildThinkingFeishu(state)
+    if (thinkingElement) elements.push(thinkingElement)
 
-      elements.push({
-        tag: 'collapsible_panel',
-        header: {
-          title: { tag: 'plain_text', content: '💭 思考过程' },
-          icon: { tag: 'standard_icon', token: 'down-outlined' },
-          icon_position: 'right',
-        },
-        elements: [{ 
-          tag: 'markdown', 
-          content: truncatedThinking 
-        }],
-      })
-    }
-  
     // 区域2: 文本内容
     if (state.textContent) {
       elements.push({ tag: 'markdown', content: state.textContent })
     }
-  
-    // 区域3: 成本信息（最底部，灰色小字）- 只在有 costInfo 时显示
-    if (costLine) {
-      elements.push({ tag: 'markdown', content: `<font color='grey'>${costLine}</font>` })
+
+    // 区域3: 底部 footer 主行 + 第二行 cost（每行单独换行）
+    const footerText = this.buildFooterPlain(state, { isFinal: true })
+    const costText = this.buildCostLinePlain(costUSD, inputTokens, outputTokens)
+    if (footerText || costText) {
+      const lines: string[] = []
+      if (footerText) lines.push(footerText)
+      if (costText) lines.push(costText)
+      elements.push({ tag: 'markdown', content: `<font color='grey'>${lines.join('\n')}</font>` })
     }
-  
+
     if (elements.length === 0) {
-      elements.push({ tag: 'markdown', content: '✅ 完成' })
+      elements.push({ tag: 'markdown', content: '已完成' })
     }
-  
+
     return JSON.stringify({
       schema: '2.0',
       config: { wide_screen_mode: true },
@@ -1264,7 +1606,35 @@ export class Engine {
     })
   }
 
-  /** 构建工具汇总消息（纯文本格式，用于不支持 HTML 的平台） */
+  /** 构建 footer 的 Markdown 渲染（全平台 plain 文本一致，斜体包装弱化为次要信息） */
+  private buildFooterMarkdown(
+    state: ChatMessageState,
+    costUSD?: number,
+    inputTokens?: number,
+    outputTokens?: number,
+  ): string {
+    const footerText = this.buildFooterPlain(state, { isFinal: true })
+    const costText = this.buildCostLinePlain(costUSD, inputTokens, outputTokens)
+    if (!footerText && !costText) return ''
+    const lines: string[] = []
+    if (footerText) lines.push(`*${footerText}*`)
+    if (costText) lines.push(`*${costText}*`)
+    // 与正文之间用分隔线区隔
+    return `\n\n---\n${lines.join('\n')}`
+  }
+
+  /** 构建最终消息的纯 Markdown 内容（用于不支持 HTML / 飞书卡片的平台，例如微信 ilink）
+   *  注意：微信只渲染最终回复 + footer，不显示 thinking 块。 */
+  private buildFinalMarkdown(
+    state: ChatMessageState,
+    costUSD?: number,
+    inputTokens?: number,
+    outputTokens?: number,
+  ): string {
+    const text = state.textContent || ''
+    const result = text + this.buildFooterMarkdown(state, costUSD, inputTokens, outputTokens)
+    return result.trim() || '已完成'
+  }
   private buildToolSummaryContent(
     state: ChatMessageState,
     options?: { wrapInCodeBlock?: boolean }
@@ -1272,9 +1642,10 @@ export class Engine {
     const tools = state.completedTools
     if (tools.length === 0) return ''
     const wrapInCodeBlock = options?.wrapInCodeBlock === true
-    const maxInputLen = wrapInCodeBlock ? 1200 : 2000
-    const maxOutputLen = wrapInCodeBlock ? 1200 : 500
-    const maxTools = wrapInCodeBlock ? 8 : tools.length
+    const cfg = this.uiConfig.toolSummary
+    const maxInputLen = cfg.maxInputLength
+    const maxOutputLen = cfg.maxOutputLength
+    const maxTools = cfg.maxTools
     const toolsToRender = tools.slice(0, maxTools)
 
     const truncateWithHint = (text: string, maxLen: number): string => {
@@ -1342,15 +1713,6 @@ export class Engine {
   /** 发送最终汇总消息（编辑统一消息为最终版本，发送工具汇总） */
   private async sendFinalSummaryMessage(platform: Platform, chatId: string, event: AgentEvent): Promise<void> {
     const state = this.getChatState(chatId)
-    // 构建成本+时间信息
-    const elapsed = state.startTime
-      ? Math.round((Date.now() - state.startTime.getTime()) / 1000)
-      : 0
-    const rawCostInfo = this.formatCostInfo(event.costUSD, event.inputTokens, event.outputTokens)
-    const costParts: string[] = []
-    if (elapsed > 0) costParts.push(`${elapsed}s`)
-    if (rawCostInfo) costParts.push(rawCostInfo)
-    const costInfo = costParts.join(' · ')
 
     // 快捷操作按钮（仅 Telegram）
     const replyKeyboard = platform.name === 'telegram'
@@ -1360,8 +1722,8 @@ export class Engine {
     // 1. 编辑统一消息为最终版本（去掉工具行）
     if (state.messageId && platform.editMessage) {
       const finalContent = platform.name === 'telegram'
-        ? this.buildFinalHtml(state, costInfo)
-        : this.buildFinalCard(state, costInfo)
+        ? this.buildFinalHtml(state, event.costUSD, event.inputTokens, event.outputTokens)
+        : this.buildFinalCard(state, event.costUSD, event.inputTokens, event.outputTokens)
 
       const options = platform.name === 'telegram'
         ? { parseMode: 'HTML' as const, inlineKeyboard: replyKeyboard }
@@ -1377,30 +1739,63 @@ export class Engine {
         }
       }
     } else if (!state.messageId) {
-      // 如果统一消息还没发送（例如只有 text），发送最终消息
-      const finalContent = platform.name === 'telegram'
-        ? this.buildFinalHtml(state, costInfo)
-        : this.buildFinalCard(state, costInfo)
+      // 如果统一消息还没发送（例如只有 text 或不支持流式编辑的平台），发送最终消息
+      let finalContent: string
+      let options: { parseMode: 'HTML' | 'Markdown'; inlineKeyboard?: typeof replyKeyboard } | undefined
 
-      const options = platform.name === 'telegram'
-        ? { parseMode: 'HTML' as const, inlineKeyboard: replyKeyboard }
-        : undefined
+      if (platform.name === 'telegram') {
+        finalContent = this.buildFinalHtml(state, event.costUSD, event.inputTokens, event.outputTokens)
+        options = { parseMode: 'HTML', inlineKeyboard: replyKeyboard }
+      } else if (platform.supportsStreaming === false) {
+        // 不支持流式编辑的纯 markdown 平台（如微信 ilink）
+        finalContent = this.buildFinalMarkdown(state, event.costUSD, event.inputTokens, event.outputTokens)
+        options = { parseMode: 'Markdown' }
+      } else {
+        // 飞书卡片
+        finalContent = this.buildFinalCard(state, event.costUSD, event.inputTokens, event.outputTokens)
+        options = undefined
+      }
 
       await platform.send(chatId, finalContent, options)
     }
 
-    // 2. 如果有已完成的工具，发送工具汇总消息（纯文本格式，确保折叠功能正常）
-    if (state.completedTools.length > 0) {
+    // 2. 如果有已完成的工具且配置启用，发送工具汇总折叠卡片
+    if (this.uiConfig.toolSummary.enabled && state.completedTools.length > 0) {
       const title = `使用工具汇总 (${state.completedTools.length}个)`
       const toolSummary = this.buildToolSummaryContent(state, {
         wrapInCodeBlock: platform.name === 'feishu',
       })
-      if (platform.sendCollapsible) {
-        // 使用纯文本格式，sendCollapsible 会自动 escapeHtml
-        await platform.sendCollapsible(chatId, title, toolSummary, { parseMode: 'text' })
-      } else {
-        await platform.send(chatId, `**${title}**\n\n${toolSummary}`, { parseMode: 'Markdown' })
+      const useCollapsible = this.uiConfig.toolSummary.collapsible
+      logger.debug('Sending tool summary', {
+        platform: platform.name,
+        toolCount: state.completedTools.length,
+        contentLength: toolSummary.length,
+        collapsible: useCollapsible,
+        hasCollapsible: !!platform.sendCollapsible,
+      })
+      try {
+        let summaryMsgId = ''
+        if (useCollapsible && platform.sendCollapsible) {
+          summaryMsgId = await platform.sendCollapsible(chatId, title, toolSummary, { parseMode: 'text' })
+        } else {
+          summaryMsgId = await platform.send(chatId, `**${title}**\n\n${toolSummary}`, { parseMode: 'Markdown' })
+        }
+        if (!summaryMsgId) {
+          logger.warn('Tool summary not delivered (empty messageId returned)', {
+            platform: platform.name,
+            toolCount: state.completedTools.length,
+            contentLength: toolSummary.length,
+          })
+        }
+      } catch (error) {
+        logger.error('Failed to send tool summary', {
+          platform: platform.name,
+          error: String(error),
+          contentLength: toolSummary.length,
+        })
       }
+    } else if (!this.uiConfig.toolSummary.enabled) {
+      logger.debug('Tool summary disabled by config', { toolCount: state.completedTools.length })
     }
 
     // 3. 不在此处 resetChatState，保留 hasSentFinal=true 防止延迟事件触发重复发送
@@ -1454,6 +1849,23 @@ export class Engine {
 
     // 转义剩余文本
     result = this.escapeHtml(result)
+
+    // 标题 (# ~ ######) → 加粗（TG HTML 不支持 h1-h6）
+    // 必须在加粗规则之前处理，否则 ## 会被误判为粗体边界
+    result = result.replace(/^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*$/gm, '<b>$1</b>')
+
+    // 无序列表 (- / * / + 开头) → 圆点
+    result = result.replace(/^[ \t]*[-*+][ \t]+/gm, '• ')
+
+    // 水平分割线 (--- / *** / ___)
+    result = result.replace(/^[ \t]*([-*_])[ \t]*\1[ \t]*\1[-*_ \t]*$/gm, '─────────')
+
+    // 引用 (> ...) — 转为 <blockquote>。注意此时已 escapeHtml，> 变成了 &gt;
+    // 连续的引用行合并为一个 blockquote
+    result = result.replace(/(^|\n)((?:&gt;[ \t]?.*(?:\n|$))+)/g, (_m, lead, block) => {
+      const inner = block.replace(/^&gt;[ \t]?/gm, '').replace(/\n$/, '')
+      return `${lead}<blockquote>${inner}</blockquote>`
+    })
 
     // 粗体 (**...** 或 __...__)
     result = result.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')
@@ -1607,7 +2019,9 @@ export class Engine {
       // 立即发送"思考中"占位消息
       const chatState = this.getChatState(msg.chatId)
       chatState.startTime = new Date()
-      chatState.thinkingStartTime = new Date()
+      // 注意：thinkingStartTime 不在这里预设，必须等真正的 thinking 事件到达再设置；
+      // 否则 buildThinkingHtml 会因为 thinkingStartTime 已存在但 thinkingContent 为空，
+      // 错误地渲染 "（模型未返回思考过程明文，已加密保护）" 占位文字。
       chatState.model = this.getEffectiveModel(chatKey)
       chatState.workDir = this.getEffectiveWorkDir(chatKey)
       await this.editOrSend(platform, msg.chatId, true) // forceSend=true 跳过节流
@@ -1673,7 +2087,15 @@ export class Engine {
         costUSD,
         inputTokens,
         outputTokens,
+        length: accumulatedText.length,
       })
+      // 单独记录 agent 完整回复内容（JSON 序列化保证单行，避免换行破坏日志格式）
+      if (accumulatedText) {
+        logger.info('Agent final message', {
+          chatId: msg.chatId,
+          content: JSON.stringify(accumulatedText),
+        })
+      }
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error)
       logger.error('Agent error', { chatId: msg.chatId, error: errMsg })
@@ -2108,6 +2530,115 @@ export class Engine {
           await platform.send(chatId, '当前平台不支持此功能')
         }
         break
+
+      case 'loop': {
+        // /loop 是 Claude Code 内置 skill（循环执行命令）。
+        // PTRS 不处理循环逻辑，只把原文转给 agent，让 Claude Code SDK 的 skill 系统接管。
+        const passContent = args ? `/loop ${args}` : '/loop'
+        const passThroughMsg: PlatformMessage = { ...msg, content: passContent }
+        await this.processChat(passThroughMsg)
+        break
+      }
+
+      case 'reload': {
+        // 热加载配置（不重启进程）：UI / 模型 / 模式 / 日志 / MCP
+        await platform.send(chatId, '⚙️ 正在重新加载配置…')
+        try {
+          const newConfig = await loadConfig()
+          const before = {
+            model: this.currentModel,
+            mode: this.currentMode,
+            logLevel: this.appConfig.logLevel,
+            streamingMs: this.uiConfig.streaming.intervalMs,
+          }
+
+          // 1) UI 配置（流式 / footer / thinking / 工具汇总）
+          this.uiConfig = Engine.resolveUiConfig(newConfig.ui)
+
+          // 2) Agent 模型 / 权限模式同步到所有 agent
+          if (newConfig.agent.model && newConfig.agent.model !== this.currentModel) {
+            this.currentModel = newConfig.agent.model
+            for (const [, agent] of this.agents) {
+              if (agent.setModel) agent.setModel(this.currentModel)
+            }
+          }
+          const newMode = newConfig.agent.permissions?.defaultMode
+          if (newMode && newMode !== this.currentMode) {
+            this.currentMode = newMode
+            for (const [, agent] of this.agents) {
+              if (agent.setPermissionMode) agent.setPermissionMode(this.currentMode)
+            }
+          }
+
+          // 3) 日志级别
+          if (newConfig.logLevel) logger.setLevel(newConfig.logLevel)
+
+          // 4) MCP 服务器（如有变更，重新加载）
+          if (newConfig.agent.mcpServers) {
+            for (const [, agent] of this.agents) {
+              if (agent.setMcpServers) agent.setMcpServers(newConfig.agent.mcpServers)
+            }
+          }
+
+          // 5) 替换 appConfig
+          this.appConfig = newConfig
+          // 平台级 thinking 覆盖依赖 appConfig.platforms，须在替换之后重建
+          this.rebuildPlatformThinking()
+
+          const lines = [
+            '✅ 配置已重新加载',
+            `• 模型: ${before.model} → ${this.currentModel}`,
+            `• 模式: ${before.mode} → ${this.currentMode}`,
+            `• 日志: ${before.logLevel || 'info'} → ${newConfig.logLevel || 'info'}`,
+            `• 流式间隔: ${before.streamingMs}ms → ${this.uiConfig.streaming.intervalMs}ms`,
+          ]
+          await platform.send(chatId, lines.join('\n'))
+          logger.info('Config reloaded via /reload', {
+            chatId, platform: platform.name,
+            model: this.currentModel, mode: this.currentMode,
+          })
+        } catch (error) {
+          const errMsg = error instanceof Error ? error.message : String(error)
+          await platform.send(chatId, `❌ 重新加载失败: ${errMsg}`)
+          logger.error('Config reload failed', { error: errMsg })
+        }
+        break
+      }
+
+      case 'restart': {
+        // 重新编译 + 重启进程：npm run build 后 spawn 新进程，老进程退出
+        await platform.send(chatId, '🔧 正在重新编译并重启进程，请稍候…')
+        try {
+          // 项目根目录：从 dist/core/engine.js 上跳两级
+          const projectRoot = resolve(fileURLToPath(import.meta.url), '..', '..', '..')
+          const isWin = process.platform === 'win32'
+          const shellCmd = 'npm run build && npm start'
+          const child = spawn(
+            isWin ? 'cmd' : 'sh',
+            isWin ? ['/c', shellCmd] : ['-c', shellCmd],
+            {
+              cwd: projectRoot,
+              detached: true,
+              stdio: 'ignore',
+              windowsHide: true,
+            }
+          )
+          child.unref()
+          logger.info('Restart triggered: rebuild + relaunch', {
+            chatId, platform: platform.name, projectRoot, childPid: child.pid,
+          })
+          await platform.send(chatId, `✅ 已派发重新构建与启动（PID=${child.pid}），当前进程将在 1 秒后退出。`)
+          setTimeout(() => {
+            this.shutdown()
+            process.exit(0)
+          }, 1000)
+        } catch (error) {
+          const errMsg = error instanceof Error ? error.message : String(error)
+          await platform.send(chatId, `❌ 重启失败: ${errMsg}`)
+          logger.error('Restart failed', { error: errMsg })
+        }
+        break
+      }
 
       case 'mcp':
         await this.handleMcpCommand(platform, chatId, args)
@@ -3106,12 +3637,16 @@ export class Engine {
           return
         }
 
+        // caption 归属优先级：images[0] > files[0] > 单独文本
+        let captionConsumed = false
+
         // 发送图片（如有 message 则作为第一张图片的 caption）
         if (body.images?.length) {
           for (let i = 0; i < body.images.length; i++) {
             const img = body.images[i]
             const buffer = Buffer.from(img.data, 'base64')
             const caption = i === 0 ? body.message : undefined
+            if (i === 0 && body.message) captionConsumed = true
             if (platform.sendImage) {
               await platform.sendImage(chatId, buffer, caption, img.fileName)
             } else {
@@ -3119,21 +3654,27 @@ export class Engine {
               await platform.send(chatId, text)
             }
           }
-        } else if (body.message) {
-          // 没有图片时才单独发送文本
-          await platform.send(chatId, body.message)
         }
 
-        // 发送文件
-        if (body.files) {
-          for (const f of body.files) {
+        // 发送文件（无图片时把 message 作为第一个文件的 caption）
+        if (body.files?.length) {
+          for (let i = 0; i < body.files.length; i++) {
+            const f = body.files[i]
             const buffer = Buffer.from(f.data, 'base64')
+            const caption = (i === 0 && !captionConsumed) ? body.message : undefined
+            if (i === 0 && !captionConsumed && body.message) captionConsumed = true
             if (platform.sendFile) {
-              await platform.sendFile(chatId, buffer, f.fileName)
+              await platform.sendFile(chatId, buffer, f.fileName, caption)
             } else {
-              await platform.send(chatId, `[文件: ${f.fileName}]`)
+              const text = caption ? `[文件: ${f.fileName}] ${caption}` : `[文件: ${f.fileName}]`
+              await platform.send(chatId, text)
             }
           }
+        }
+
+        // 仅有文本（无图无文件）时单独发送
+        if (!captionConsumed && body.message && !body.images?.length && !body.files?.length) {
+          await platform.send(chatId, body.message)
         }
 
         res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -3147,6 +3688,11 @@ export class Engine {
 
   /** 关闭 API Server 并清理端口文件 */
   shutdown(): void {
+    // 清理入站聚合定时器
+    for (const buf of this.incomingBuffers.values()) {
+      clearTimeout(buf.timer)
+    }
+    this.incomingBuffers.clear()
     if (this.apiServer) {
       this.apiServer.close()
       const portFile = join(this.ptrsDir, 'api.port')

@@ -30,6 +30,12 @@ const defaultConfig: AppConfig = {
   },
   platforms: {},
   projects: [],
+  ui: {
+    streaming: { enabled: true, intervalMs: 200 },
+    footer: { enabled: true, status: true, elapsed: true, model: true, workDir: true, cost: true },
+    thinking: { enabled: true, collapsible: true, maxLength: 1500 },
+    toolSummary: { enabled: true, collapsible: true, maxTools: 8, maxInputLength: 1200, maxOutputLength: 1200 },
+  },
 }
 
 /** 获取示例配置文件路径 */
@@ -461,7 +467,7 @@ function validatePlatformConfig(config: AppConfig): string[] {
   )
 
   if (enabledPlatforms.length === 0) {
-    issues.push('没有启用任何平台 (platforms.telegram.enabled 或 platforms.feishu.enabled)')
+    issues.push('没有启用任何平台 (platforms.telegram.enabled / platforms.feishu.enabled / platforms.weixin.enabled)')
   }
 
   // 验证 Telegram 配置
@@ -483,6 +489,14 @@ function validatePlatformConfig(config: AppConfig): string[] {
     }
   }
 
+  // 验证微信（个人）配置
+  if (platforms?.weixin?.enabled) {
+    const wx = platforms.weixin
+    if (!wx.token || wx.token === '${WEIXIN_TOKEN}' || wx.token.trim() === '') {
+      issues.push('微信平台已启用但未配置 token (platforms.weixin.token)')
+    }
+  }
+
   return issues
 }
 
@@ -501,8 +515,8 @@ function validateProjectConfig(config: AppConfig): string[] {
 
     if (!project.platform) {
       issues.push(`项目[${i}] 未指定平台 (platform)`)
-    } else if (!['telegram', 'feishu'].includes(project.platform)) {
-      issues.push(`项目[${i}] 平台 "${project.platform}" 无效，必须是 telegram 或 feishu`)
+    } else if (!['telegram', 'feishu', 'weixin'].includes(project.platform)) {
+      issues.push(`项目[${i}] 平台 "${project.platform}" 无效，必须是 telegram、feishu 或 weixin`)
     } else {
       // 检查项目引用的平台是否已启用
       const platformConfig = platforms?.[project.platform as keyof typeof platforms]
@@ -625,6 +639,13 @@ export async function loadConfig(configPath?: string): Promise<AppConfig> {
 
   // 合并 agent：默认 < claude(非codex) < codexToml < projectConfig
   // 合并 codex：codexToml < projectConfig
+  // 合并 ui：默认 < projectConfig（深合并三个子段）
+  const mergedUi = {
+    streaming: { ...defaultConfig.ui!.streaming, ...projectConfig.ui?.streaming },
+    footer: { ...defaultConfig.ui!.footer, ...projectConfig.ui?.footer },
+    thinking: { ...defaultConfig.ui!.thinking, ...projectConfig.ui?.thinking },
+    toolSummary: { ...defaultConfig.ui!.toolSummary, ...projectConfig.ui?.toolSummary },
+  }
   const finalConfig: AppConfig = {
     agentType: projectConfig.agentType || defaultConfig.agentType,
     agent: {
@@ -640,6 +661,7 @@ export async function loadConfig(configPath?: string): Promise<AppConfig> {
     },
     platforms: projectConfig.platforms || defaultConfig.platforms,
     projects: projectConfig.projects || defaultConfig.projects,
+    ui: mergedUi,
     logLevel,
   }
 

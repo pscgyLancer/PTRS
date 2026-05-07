@@ -142,6 +142,9 @@ export interface StreamingController {
 /** Platform 接口 */
 export interface Platform {
   readonly name: string
+  /** 平台是否支持流式更新（编辑同一条消息或服务端流式控制器）。
+   *  false 表示该平台只能"一发即定"，engine 会跳过中间增量、仅在 done 时发一条完整消息。默认视为 true。 */
+  readonly supportsStreaming?: boolean
   start(handler: MessageHandler): Promise<void>
   /** 发送消息，返回 messageId */
   send(chatId: string, text: string, options?: SendOptions): Promise<string>
@@ -204,12 +207,36 @@ export interface TelegramConfig extends PlatformConfigBase {
   token: string
   /** 代理地址，如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080 */
   proxy?: string
+  /** 平台级 UI 覆盖（覆盖全局 ui.thinking 等） */
+  ui?: PlatformUIOverride
 }
 
 /** 飞书配置 */
 export interface FeishuConfig extends PlatformConfigBase {
   appId: string
   appSecret: string
+  /** 平台级 UI 覆盖（覆盖全局 ui.thinking 等） */
+  ui?: PlatformUIOverride
+}
+
+/** 个人微信（ilink bot）配置 */
+export interface WeixinConfig extends PlatformConfigBase {
+  /** ilink bot Bearer token（必填） */
+  token: string
+  /** ilink API base URL，默认 https://ilinkai.weixin.qq.com */
+  baseUrl?: string
+  /** CDN base URL，默认 https://novac2c.cdn.weixin.qq.com/c2c */
+  cdnBaseUrl?: string
+  /** 路由 tag（可选） */
+  routeTag?: string
+  /** 账号标签（用于状态目录隔离），默认 default */
+  accountId?: string
+  /** 长轮询超时（毫秒），默认 35000 */
+  longPollTimeoutMs?: number
+  /** HTTP 代理（仅 ilink API 使用，CDN 始终直连） */
+  proxy?: string
+  /** 平台级 UI 覆盖（注意：微信目前不渲染 thinking 块，此字段当前无实际效果，保留以备未来扩展） */
+  ui?: PlatformUIOverride
 }
 
 /** 项目配置 */
@@ -224,10 +251,25 @@ export interface ModelOption {
   label: string
 }
 
+/** Claude 思考过程（extended thinking）配置 */
+export interface ClaudeThinkingConfig {
+  /**
+   * 思考模式：
+   * - 'adaptive': 模型自适应决定（默认）。简单问题模型可能不思考 → 没有折叠面板
+   * - 'enabled': 强制启用，使用 budgetTokens 预算（适合 IM 场景测试折叠效果）
+   * - 'disabled': 关闭思考
+   */
+  mode?: 'adaptive' | 'enabled' | 'disabled'
+  /** 仅 mode='enabled' 时使用，默认 8000 */
+  budgetTokens?: number
+}
+
 /** Claude 专属配置 */
 export interface ClaudeConfig {
   /** Claude 可选模型列表 */
   models?: ModelOption[]
+  /** 思考过程配置 */
+  thinking?: ClaudeThinkingConfig
 }
 
 /** Codex Agent 配置 */
@@ -238,6 +280,75 @@ export interface CodexConfig {
   reasoningEffort?: string
   /** Codex 可选模型列表 */
   models?: ModelOption[]
+}
+
+/** 流式输出配置（飞书+TG 统一） */
+export interface StreamingConfig {
+  /** 是否启用流式输出（关闭后仅在 done 时发送最终消息），默认 true */
+  enabled?: boolean
+  /** 流式更新节流间隔（ms），默认 150 */
+  intervalMs?: number
+}
+
+/** 消息底部 footer 配置（飞书+TG 统一） */
+export interface FooterConfig {
+  /** 是否显示 footer，默认 true */
+  enabled?: boolean
+  /** 显示当前状态（🤔 思考中 / 🛠 调用工具 / 💬 生成中 / ✅ 完成），默认 true */
+  status?: boolean
+  /** 显示耗时，默认 true */
+  elapsed?: boolean
+  /** 显示模型名，默认 true */
+  model?: boolean
+  /** 显示工作目录名，默认 true */
+  workDir?: boolean
+  /** 完成时显示成本/Token 用量，默认 true */
+  cost?: boolean
+}
+
+/** 思考过程展示配置（飞书+TG 统一，可被平台级覆盖） */
+export interface ThinkingConfig {
+  /** 是否展示思考过程，默认 true */
+  enabled?: boolean
+  /** 是否使用可折叠面板（飞书 collapsible_panel / TG <blockquote expandable>），默认 true */
+  collapsible?: boolean
+  /** 思考内容最大字符长度（超出截断），默认 1500 */
+  maxLength?: number
+  /**
+   * 仅收到加密签名（无明文 thinking_delta，例如 Claude 4 默认 / display:"omitted" /
+   * redacted_thinking / 第三方网关脱敏）时如何渲染，默认 'hide'：
+   * - 'hide'        完全不渲染思考块（参考 lobehub：没明文就不展示）
+   * - 'placeholder' 渲染占位文字 "_（模型未返回思考过程明文，已加密保护）_"
+   * - 'badge'       仅渲染标题（如"思考了 X.Xs"），不带正文
+   */
+  encryptedFallback?: 'hide' | 'placeholder' | 'badge'
+}
+
+/** 平台级 UI 覆盖（目前仅支持 thinking，按需扩展） */
+export interface PlatformUIOverride {
+  thinking?: ThinkingConfig
+}
+
+/** 工具汇总配置 */
+export interface ToolSummaryConfig {
+  /** 完成后是否追加"使用工具汇总"折叠卡片，默认 true */
+  enabled?: boolean
+  /** 是否折叠展示（飞书 collapsible_panel / TG blockquote expandable），默认 true */
+  collapsible?: boolean
+  /** 最多显示的工具条目数（超出会显示"已省略 N 个"），默认 8 */
+  maxTools?: number
+  /** 单条工具的 input 最大字符长度（超出截断），默认 1200 */
+  maxInputLength?: number
+  /** 单条工具的 output 最大字符长度（超出截断），默认 1200 */
+  maxOutputLength?: number
+}
+
+/** UI 配置（统一 streaming/footer/thinking/toolSummary） */
+export interface UIConfig {
+  streaming?: StreamingConfig
+  footer?: FooterConfig
+  thinking?: ThinkingConfig
+  toolSummary?: ToolSummaryConfig
 }
 
 /** 应用配置 */
@@ -252,8 +363,11 @@ export interface AppConfig {
   platforms: {
     telegram?: TelegramConfig
     feishu?: FeishuConfig
+    weixin?: WeixinConfig
   }
   projects: ProjectConfig[]
+  /** UI 配置（流式输出/footer/thinking，飞书与 Telegram 统一） */
+  ui?: UIConfig
   /** 日志级别：debug | info | warn | error */
   logLevel?: 'debug' | 'info' | 'warn' | 'error'
 }
@@ -357,6 +471,9 @@ export type CommandType =
   | 'chatlog'
   | 'agent'
   | 'git_push'
+  | 'restart'
+  | 'reload'
+  | 'loop'
 
 /** 命令解析结果 */
 export interface ParsedCommand {
