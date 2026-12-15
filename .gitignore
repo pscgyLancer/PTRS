@@ -29,3 +29,8 @@ npm-debug.log*
 coverage/
 
 nul
+# PTRS runtime data / attachments
+.ptrs/
+
+# Local reference projects
+reference/
