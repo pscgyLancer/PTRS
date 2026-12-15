@@ -110,7 +110,7 @@ PTRS 自带 `/loop` 命令：
 
 ```bash
 # 1. 克隆 + 编译
-git clone <repo-url>
+git clone https://github.com/pscgyLancer/PTRS.git
 cd PTRS
 npm install
 npm run build
@@ -126,6 +126,8 @@ ptrs
 ```
 
 启动成功后，去你的 IM 给机器人发 `/help` 即可看到所有命令。
+
+> ⚠️ **安全注意**：`config.jsonc`、`.env` 和 `.ptrs/`（运行时数据与附件）已加入 `.gitignore`，不要把机器人 Token、App Secret 等凭证提交到仓库。PTRS 能让 Agent 操作本机文件和执行命令，只把机器人开放给可信的人，并按需收紧权限模式。
 
 ---
 
@@ -148,3 +150,7 @@ ptrs
 ## 七、一句话总结给老板
 
 > **PTRS = AI 编码助手的 IM 远程控制器。把"必须坐在电脑前敲终端"的 AI，变成"随时随地一句话调动"的 AI 同事。**
+
+---
+
+Author: [pscgyLancer](https://github.com/pscgyLancer) · License: MIT
